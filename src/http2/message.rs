@@ -5,6 +5,7 @@
 //! which version carried them.
 
 use super::error::Violation;
+use crate::head;
 use crate::http::{Request, Response, reason, split_target};
 
 /// The fields that name an HTTP/1.1 connection and never travel in
@@ -19,8 +20,15 @@ const CONNECTION_SPECIFIC: [&str; 6] = [
 ];
 
 /// Refuse a header list that is malformed (section 8.2): a name empty or
-/// not lowercase, or a pseudo-field after a regular one. Its size the
-/// decoder held to `SETTINGS_MAX_HEADER_LIST_SIZE` as it read it
+/// not lowercase, a pseudo-field after a regular one, and a field
+/// HTTP/1.1's head refuses, by the one check it holds a field to — a
+/// regular name that is not a token, and a value holding a CR, an LF or a
+/// NUL (section 8.2.1; `crate::head::field` and `crate::head::one_line`).
+/// Every header list read is held to it, and every one written before any
+/// of it goes out (`Client::send_from`, `Server::respond`); until
+/// 2026-12-05 a value was passed as it came and written as handed (open
+/// problem 295). Its size the decoder held to
+/// `SETTINGS_MAX_HEADER_LIST_SIZE` as it read it
 /// ([`Decoded`](super::hpack::Decoded)).
 ///
 /// # Errors
@@ -28,7 +36,7 @@ const CONNECTION_SPECIFIC: [&str; 6] = [
 /// A `PROTOCOL_ERROR` for the stream it arrived on.
 pub fn check(fields: &[(String, String)]) -> Result<(), Violation> {
     let mut regular = false;
-    for (name, _) in fields {
+    for (name, value) in fields {
         if name.is_empty() || name.bytes().any(|b| b.is_ascii_uppercase()) {
             return Err(Violation::protocol(format!("a field name {name:?}")));
         }
@@ -37,6 +45,12 @@ pub fn check(fields: &[(String, String)]) -> Result<(), Violation> {
             return Err(Violation::protocol(format!("{name} after a regular field")));
         }
         regular |= !pseudo;
+        let held = if pseudo {
+            head::one_line(format_args!("the field {name}"), value)
+        } else {
+            head::field(name, value)
+        };
+        held.map_err(|refused| Violation::protocol(refused.message))?;
     }
     Ok(())
 }
@@ -163,6 +177,7 @@ pub fn carried(headers: &[(String, String)]) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http2::error::ErrorCode;
 
     fn fields(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs
@@ -220,5 +235,23 @@ mod tests {
         assert!(response_of(fields(&[(":status", "2000")]), Vec::new(), Vec::new()).is_err());
         let answer = response_of(fields(&[(":status", "404")]), Vec::new(), Vec::new());
         assert_eq!(answer.expect("read").reason, "Not Found");
+    }
+
+    /// Open problem 295, 2026-12-05: a value holding a CR, an LF or a NUL
+    /// was passed as it came, a request smuggled where an intermediary
+    /// carries it on as HTTP/1.1.
+    #[test]
+    fn a_field_that_would_end_its_line_is_malformed() {
+        for value in ["a\r\nhost: b", "a\nb", "a\rb", "a\0b"] {
+            let regular = check(&fields(&[(":method", "GET"), ("x-said", value)]));
+            let refused = regular.expect_err(value);
+            assert_eq!(refused.code, ErrorCode::Protocol);
+            assert!(refused.message.contains("x-said"), "{}", refused.message);
+            let pseudo = check(&fields(&[(":path", value)])).expect_err(value);
+            assert!(pseudo.message.contains(":path"), "{}", pseudo.message);
+        }
+        assert!(check(&fields(&[("x said", "a")])).is_err(), "not a token");
+        let held = fields(&[(":path", "/"), ("x-said", "a \tb\u{e9}")]);
+        assert!(check(&held).is_ok(), "space, tab, obs-text");
     }
 }

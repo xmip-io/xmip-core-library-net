@@ -337,4 +337,50 @@ mod tests {
         assert_eq!(head.stream, 1);
         assert!(head.has(frame::END_STREAM));
     }
+
+    /// Open problem 295, 2026-12-05: a field value holding a CR, an LF or a
+    /// NUL was written as handed. A request so is refused before it takes
+    /// a stream, an answer before any of it is written and its stream
+    /// reset, and the connection goes on.
+    #[test]
+    fn a_field_that_would_end_its_line_is_refused_before_it_is_written_both_ways() {
+        let (near, far) = pair(|socket| {
+            let mut server = Server::handshake(socket, still()).expect("handshake");
+            let (mut streams, mut refused) = (Vec::new(), Vec::new());
+            let trailed = Response::new(200).body(b"x");
+            for answer in [
+                Response::new(200).header("X-Said", "a\r\nb"),
+                trailed.trailer("grpc-message", "a\0b"),
+                Response::new(204),
+            ] {
+                let (id, _) = server.next_request().expect("read").expect("one");
+                streams.push(id);
+                if let Err(failure) = server.respond(id, &answer) {
+                    refused.push(failure.message);
+                }
+            }
+            server.close();
+            (streams, refused)
+        });
+        let mut client = Client::handshake(near, "http", still()).expect("handshake");
+        for value in ["a\r\nhost: b", "a\nb", "a\rb", "a\0b"] {
+            let request = Request::new("GET", "/").header("X-Said", value);
+            let refused = client.send(&request).expect_err(value);
+            assert!(refused.message.contains("x-said"), "{refused}");
+        }
+        let path = Request::new("GET", "/a HTTP/1.1\r\nhost: b");
+        assert!(client.send(&path).is_err(), "a path too");
+        for _ in 0..2 {
+            let reset = client.send(&Request::new("GET", "/")).expect_err("reset");
+            assert!(reset.message.contains("Internal"), "{reset}");
+        }
+        let answer = client.send(&Request::new("GET", "/")).expect("answered");
+        assert_eq!(answer.status, 204);
+        client.close();
+        let (streams, refused) = far.join().expect("thread");
+        assert_eq!(streams, [1, 3, 5], "no refused request took a stream");
+        assert_eq!(refused.len(), 2, "{refused:?}");
+        assert!(refused[0].contains("x-said"), "{refused:?}");
+        assert!(refused[1].contains("grpc-message"), "{refused:?}");
+    }
 }

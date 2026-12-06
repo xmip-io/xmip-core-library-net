@@ -16,7 +16,7 @@ use xcore::clock::Stepped;
 use super::connection::Connection;
 use super::error::ErrorCode;
 use super::frame::{self, ACK, END_HEADERS, END_STREAM, Frame, Kind};
-use super::hpack::{integer, table};
+use super::hpack::{Encoder, integer, table};
 use super::{Limits, Now, PREFACE, Server};
 
 /// What the peer sends, read off in order, and what this side wrote.
@@ -166,6 +166,43 @@ fn a_header_block_that_references_one_entry_a_quarter_million_times_holds_nothin
     // :method GET, :scheme http and :path /, at 32 octets each beside.
     assert_eq!(held, 42 + 43 + 38, "only stream 3's head is held");
     assert!(connection.streams[&3].finished());
+}
+
+/// Open problem 295, 2026-12-05: a field value holding a CR, an LF or a
+/// NUL was read as well formed, a request smuggled where an intermediary
+/// carries it on as HTTP/1.1. Each is a stream error now, the connection
+/// going on and its table in step.
+#[test]
+fn a_field_value_that_would_end_its_line_resets_its_stream_and_the_connection_goes_on() {
+    let mut encoder = Encoder::new(4096, false);
+    let smuggled = [
+        ("x-said", "a\r\ncontent-length: 0"),
+        ("x-said", "a\nb"),
+        ("x-said", "a\rb"),
+        ("x-said", "a\0b"),
+        (":path", "/a\r\nhost: b"),
+    ];
+    let whole = END_HEADERS | END_STREAM;
+    let mut frames = Vec::new();
+    for (id, (name, value)) in (1..).step_by(2).zip(smuggled) {
+        let block = encoder.encode([(":method", "GET"), (":scheme", "http"), (name, value)]);
+        frames.push(Frame::new(Kind::Headers, whole, id, block));
+    }
+    let next = encoder.encode([(":method", "GET"), (":scheme", "http"), (":path", "/")]);
+    frames.push(Frame::new(Kind::Headers, whole, 11, next));
+    let (connection, written, ended) = served(&frames, Limits::DEFAULT);
+
+    assert!(!ended, "the connection goes on");
+    assert_eq!(goaway(&written), None);
+    let resets: Vec<_> = written
+        .iter()
+        .filter(|frame| frame.kind == Kind::RstStream)
+        .map(|frame| (frame.stream, frame.word(0)))
+        .collect();
+    let protocol = Some(ErrorCode::Protocol.code());
+    let expected: Vec<(u32, _)> = (1..10).step_by(2).map(|id| (id, protocol)).collect();
+    assert_eq!(resets, expected);
+    assert!(connection.streams[&11].finished(), "the next is read whole");
 }
 
 #[test]

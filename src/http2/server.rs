@@ -10,7 +10,7 @@ use super::Now;
 use super::connection::Connection;
 use super::error::ErrorCode;
 use super::limits::Limits;
-use super::message::{carried, request_of, response_fields};
+use super::message::{carried, check, request_of, response_fields};
 use super::preface::PREFACE;
 use crate::NetError;
 use crate::http::{Request, Response};
@@ -139,7 +139,11 @@ impl<S: Read + Write> Server<S> {
     ///
     /// # Errors
     ///
-    /// Where the connection broke, or the client reset the stream.
+    /// Where the connection broke, or the client reset the stream; and
+    /// where a header or a trailer of `response` is one HTTP/2 may not
+    /// carry (`message::check`) — a value holding a CR, an LF or a NUL, a
+    /// name that is not a token — refused in words before any of the answer
+    /// is written, and the stream reset, so the client is not left waiting.
     pub fn respond(&mut self, stream: u32, response: &Response) -> Result<(), NetError> {
         if !self.answering.remove(&stream) {
             return Err(NetError::new(format!(
@@ -148,6 +152,12 @@ impl<S: Read + Write> Server<S> {
         }
         let head = response_fields(response);
         let trailers = carried(&response.trailers);
+        if let Err(refused) = check(&head).and_then(|()| check(&trailers)) {
+            let reset = self.connection.reset(stream, ErrorCode::Internal);
+            self.connection.streams.remove(&stream);
+            reset?;
+            return Err(NetError::new(refused.message));
+        }
         let bodiless = response.body.is_empty();
         let answered: Result<(), NetError> = self.connection.together(|connection| {
             connection.send_headers(stream, &head, bodiless && trailers.is_empty())?;

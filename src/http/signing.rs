@@ -15,18 +15,18 @@
 use super::message::{Message, framed};
 use super::{Request, read_request_head, request_line};
 use crate::NetError;
+use crate::head::one_line;
 
 /// The challenge for signing `request` under `scope`, its body `length`
 /// bytes long.
 ///
 /// # Errors
 ///
-/// Where `scope` holds a line break, which would end its line early, or the
-/// request's head is one its writer refuses (`super::message::framed`).
+/// Where `scope` holds a CR, an LF or a NUL, which would end its line early
+/// (`crate::head::one_line`), or the request's head is one its writer
+/// refuses (`super::message::framed`).
 pub fn challenge(scope: &str, request: &Request, length: u64) -> Result<Vec<u8>, NetError> {
-    if scope.contains(['\r', '\n']) {
-        return Err(NetError::new("a signing scope holds a line break"));
-    }
+    one_line(format_args!("the signing scope {scope:?}"), scope)?;
     let first = request_line(request);
     let message = Message {
         first: &first,

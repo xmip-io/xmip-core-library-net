@@ -10,7 +10,7 @@ use super::connection::{Connection, refused};
 use super::error::ErrorCode;
 use super::frame::MAX_STREAM_ID;
 use super::limits::Limits;
-use super::message::{request_fields, response_of};
+use super::message::{check, request_fields, response_of};
 use crate::NetError;
 use crate::http::{Request, Response, Streamed};
 
@@ -70,14 +70,20 @@ impl<S: Read + Write> Client<S> {
     ///
     /// # Errors
     ///
-    /// As [`Client::send`], and where `body` could not be written whole.
+    /// As [`Client::send`], and where `body` could not be written whole; and
+    /// where a field of `request`, its method and path among them, is one
+    /// HTTP/2 may not carry (`message::check`) — a value holding a CR, an
+    /// LF or a NUL, a name that is not a token — refused in words before
+    /// anything is written or a stream taken, which saying it again would
+    /// not change.
     pub fn send_from<E: From<NetError>>(
         &mut self,
         request: &Request,
         body: Streamed<'_, E>,
     ) -> Result<Response, E> {
-        let id = self.opened()?;
         let fields = request_fields(&self.scheme, request);
+        check(&fields).map_err(|refused| NetError::new(refused.message))?;
+        let id = self.opened()?;
         let length = body.length();
         self.connection.together(|connection| {
             connection.send_headers(id, &fields, length == 0)?;

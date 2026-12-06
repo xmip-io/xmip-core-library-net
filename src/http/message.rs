@@ -8,7 +8,7 @@ use super::body::frames;
 use super::find;
 use super::streamed::Streamed;
 use crate::NetError;
-use crate::head::write_fields;
+use crate::head::{one_line, write_fields};
 
 /// One message as it is written: its first line, headers and trailer; its
 /// body is handed beside it, its length known before it is read.
@@ -58,9 +58,9 @@ pub(super) fn write_message<E: From<NetError>>(
 ///
 /// # Errors
 ///
-/// Where the first line holds a CR, an LF or a NUL, or a header or trailer
-/// is one no head may carry (`crate::head::field`): nothing is written,
-/// rather than a line ended early (open problem 287).
+/// Where the first line holds a CR, an LF or a NUL (`crate::head::one_line`),
+/// or a header or trailer is one no head may carry (`crate::head::field`):
+/// nothing is written, rather than a line ended early (open problem 287).
 pub(super) fn framed(message: &Message<'_>, length: u64) -> Result<(String, String), NetError> {
     let lines = |fields: &[(String, String)]| {
         let mut lines = String::new();
@@ -73,11 +73,7 @@ pub(super) fn framed(message: &Message<'_>, length: u64) -> Result<(String, Stri
         ""
     };
     let first = message.first;
-    if first.contains(['\r', '\n', '\0']) {
-        return Err(NetError::new(format!(
-            "a first line that holds a CR, an LF or a NUL: {first:?}"
-        )));
-    }
+    one_line(format_args!("the first line {first:?}"), first)?;
     let fields = lines(message.headers)?;
     Ok(if message.bodiless {
         (format!("{first}\r\n{fields}{close}\r\n"), String::new())

@@ -12,6 +12,7 @@
 //! Each line is read by [`crate::read::line`], under its ceiling and
 //! its UTF-8 policy.
 
+use std::fmt;
 use std::io::BufRead;
 
 use crate::NetError;
@@ -82,10 +83,10 @@ pub fn fields(lines: &[String]) -> Result<Vec<(String, String)>, NetError> {
 }
 
 /// Refuse a field no head may carry, read or written: a name that is not a
-/// token, and a value holding a CR, an LF or a NUL, which RFC 9110 section
-/// 5.5 allows in none. Read, such a field is one two readers can read
-/// apart; written, it would end its line early and write a field, or a
-/// request, of its own (header injection).
+/// token, and a value [`one_line`] refuses. Read, such a field is one two
+/// readers can read apart; written, it would end its line early and write
+/// a field, or a request, of its own (header injection). HTTP/2 holds
+/// every regular field it reads or writes to it too (`crate::http2`).
 ///
 /// # Errors
 ///
@@ -96,10 +97,22 @@ pub fn field(name: &str, value: &str) -> Result<(), NetError> {
             "a field name that is not a token: {name:?}"
         )));
     }
-    if value.contains(['\r', '\n', '\0']) {
-        return Err(NetError::new(format!(
-            "the field {name} holds a CR, an LF or a NUL"
-        )));
+    one_line(format_args!("the field {name}"), value)
+}
+
+/// Refuse `text` that would end its line early: one holding a CR, an LF or
+/// a NUL, which RFC 9110 section 5.5 allows in no field value and RFC 9113
+/// section 8.2.1 in none HTTP/2 carries. The rule is written here once:
+/// HTTP/1.1 holds every field ([`field`]) and its first line to it, a
+/// signing challenge its scope, and HTTP/2 every field it reads or writes,
+/// its pseudo-fields among them. `what` names `text` in the refusal.
+///
+/// # Errors
+///
+/// Where `text` holds one, said in words.
+pub fn one_line(what: fmt::Arguments<'_>, text: &str) -> Result<(), NetError> {
+    if text.contains(['\r', '\n', '\0']) {
+        return Err(NetError::new(format!("{what} holds a CR, an LF or a NUL")));
     }
     Ok(())
 }
