@@ -72,25 +72,11 @@ xcore = { workspace = true, features = ["test-support"] }
 # A test's own temporary folder (`file::temporary`); for the tests only.
 file = { workspace = true, features = ["test-support"] }
 
-[lints.rust]
-# deny, not forbid: the crate's calls to the operating system — Windows'
-# named pipe and TCP connect, Linux's IEEE 802.15.4 socket — cross a C
-# interface in one folder, `src/system/`, each file lowering this at its
-# top (ADR-0050, amendments 2026-10-21, 2026-11-14 and 2026-11-27;
-# `test/Unsafe.Test.ps1` holds the folder). Every other file of the crate
-# writes no unsafe code.
-unsafe_code = "deny"
-
-[lints.clippy]
-# Warned, never denied. doc/governance/rust-style.md section 3: a function
-# length gate was tried in this estate's PowerShell and produced a sixteen-entry
-# waiver list while catching nothing. The number worth reading is branches, and
-# clippy prints both.
-too_many_lines = "warn"
-
-# The ones that catch real defects rather than taste.
-pedantic = { level = "warn", priority = -1 }
-missing_errors_doc = "warn"
-missing_panics_doc = "warn"
-unwrap_used = "warn"
-expect_used = "allow"
+# The workspace's lints, whose unsafe_code is deny: the crate's calls to the
+# operating system — Windows' named pipe and TCP connect, Linux's IEEE
+# 802.15.4 socket — cross a C interface in one folder, `src/system/`, each
+# file lowering it at its top (ADR-0050, amendments 2026-10-21, 2026-11-14
+# and 2026-11-27; `test/Unsafe.Test.ps1` holds the folder). Every other file
+# of the crate writes no unsafe code.
+[lints]
+workspace = true
