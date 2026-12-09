@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository = "https://github.com/xmip-io/xmip-core-library-net"
-description = "Network primitives the capabilities share, one copy of each: an address, a URI's authority, path and endpoint, a network in prefix notation, a MAC address, the one TCP connect, a line-oriented head, HTTP/1.1 and HTTP/2 with HPACK, both halves, the one named pipe, Linux's IEEE 802.15.4 socket, and JSON-RPC 2.0, both framings."
+description = "Network primitives the capabilities share, one copy of each: an address, a URI's authority, path and endpoint, a network in prefix notation, a MAC address, the one TCP connect and the one reach of a crossing, within the proxy settings a node lends, with whom an accepted connection is for behind a proxy it trusts, a line-oriented head, HTTP/1.1 and HTTP/2 with HPACK, both halves, the one named pipe, Linux's IEEE 802.15.4 socket, and JSON-RPC 2.0, both framings."
 
 [lib]
 path = "src/lib.rs"

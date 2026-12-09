@@ -7,8 +7,11 @@
 //! ([`uri`]), a TCP connection to every
 //! address a peer resolves to in turn ([`connect`]), a refusal answered at
 //! once and a SYN nobody answered sent again as the node's `[tuning]` says
-//! ([`Retransmission`]), reading off a connection
-//! under a ceiling ([`read`]), a length-prefixed frame as Xmip's node-to-node
+//! ([`Retransmission`]), a crossing reached within the infrastructure's
+//! proxy settings, through the [`Reach`] the node lends ([`reach`]), and
+//! whom an accepted connection is for where a trusted proxy in front says
+//! so, through the [`Front`] it lends ([`fronted`]; ADR-0078), reading off
+//! a connection under a ceiling ([`read`]), a length-prefixed frame as Xmip's node-to-node
 //! protocols write one ([`frame`]) and the one refusal of a size over a ceiling
 //! ([`ceiling`]), a head as the line-oriented protocols write
 //! it ([`head`]), the code their replies open with ([`reply`]), the most a
@@ -59,6 +62,7 @@ mod endpoint;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixture;
 pub mod frame;
+mod front;
 pub mod grpc;
 pub mod head;
 pub mod http;
@@ -68,6 +72,7 @@ pub mod login;
 pub mod mac;
 mod network;
 pub mod pipe;
+mod reach;
 pub mod read;
 pub mod reply;
 #[cfg(feature = "rpc")]
@@ -82,7 +87,9 @@ pub mod watched;
 
 pub use connect::{RETRANSMISSION, Retransmission, connect, retransmission, retransmit_by};
 pub use endpoint::{Endpoint, Schemes};
+pub use front::{Front, Tells, front_by, fronted, tells};
 pub use network::Network;
+pub use reach::{Reach, reach, reach_by};
 pub use target::{PATH_SCHEME, Target, scheme_of};
 
 /// The largest single Stream, body or message Xmip reads off one connection,
