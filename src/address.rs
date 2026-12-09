@@ -36,19 +36,36 @@ mod tests {
 
     #[test]
     fn an_address_is_read_bare_with_a_port_and_in_brackets() {
-        let four: IpAddr = "192.0.2.10".parse().expect("v4");
-        let six: IpAddr = "2001:db8::1".parse().expect("v6");
+        let four: IpAddr = "192.0.2.10".parse().expect("the IPv4 address should parse");
+        let six: IpAddr = "2001:db8::1"
+            .parse()
+            .expect("the IPv6 address should parse");
 
-        assert_eq!(parse("192.0.2.10").expect("bare"), four);
-        assert_eq!(parse(" 192.0.2.10:4711 ").expect("port"), four);
-        assert_eq!(parse("2001:db8::1").expect("bare"), six);
-        assert_eq!(parse("[2001:db8::1]").expect("brackets"), six);
-        assert_eq!(parse("[2001:db8::1]:443").expect("port"), six);
+        assert_eq!(
+            parse("192.0.2.10").expect("the bare form should parse"),
+            four
+        );
+        assert_eq!(
+            parse(" 192.0.2.10:4711 ").expect("the form with a port should parse"),
+            four
+        );
+        assert_eq!(
+            parse("2001:db8::1").expect("the bare form should parse"),
+            six
+        );
+        assert_eq!(
+            parse("[2001:db8::1]").expect("the bracketed form should parse"),
+            six
+        );
+        assert_eq!(
+            parse("[2001:db8::1]:443").expect("the form with a port should parse"),
+            six
+        );
     }
 
     #[test]
     fn text_that_is_no_address_is_refused_and_named() {
-        let error = parse("not-an-address").expect_err("refused");
+        let error = parse("not-an-address").expect_err("the call should be refused");
         assert!(error.message.contains("not-an-address"), "{error}");
     }
 }

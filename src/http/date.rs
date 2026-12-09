@@ -25,8 +25,16 @@ pub fn rfc1123(unix_seconds: i64) -> String {
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
     let moment = CivilTime::from_unix(unix_seconds);
-    let weekday = DAYS[moment.weekday() as usize % 7];
-    let month = MONTHS[(moment.month as usize + 11) % 12];
+    let weekday = DAYS
+        .get(moment.weekday() as usize)
+        .copied()
+        .unwrap_or_default();
+    let month = moment
+        .month
+        .checked_sub(1)
+        .and_then(|month| MONTHS.get(month as usize))
+        .copied()
+        .unwrap_or_default();
     format!(
         "{weekday}, {:02} {month} {:04} {:02}:{:02}:{:02} GMT",
         moment.day, moment.year, moment.hour, moment.minute, moment.second

@@ -9,7 +9,10 @@
 //! client reached is the one read and written, and the next instance is
 //! made before a connected one is handed out, so a client always finds one
 //! listening and one client is one connection (`pipe::windows::Listener`).
-#![allow(unsafe_code)]
+#![expect(
+    unsafe_code,
+    reason = "a pipe's instances, descriptor and client are made and asked through Windows' C interface"
+)]
 
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::time::Duration;
@@ -87,7 +90,7 @@ pub(crate) fn instance(
         PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
     let attributes = SECURITY_ATTRIBUTES {
-        nLength: u32::try_from(std::mem::size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
         lpSecurityDescriptor: descriptor.0,
         bInheritHandle: 0,
     };

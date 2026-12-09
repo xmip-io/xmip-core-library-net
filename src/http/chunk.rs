@@ -25,7 +25,7 @@ use crate::head::token_character;
 pub(super) fn size(line: &str) -> Result<usize, NetError> {
     let broken = || NetError::new(format!("a chunk's size line Xmip cannot read: {line:?}"));
     let digits = line.bytes().take_while(u8::is_ascii_hexdigit).count();
-    let (size, mut rest) = line.split_at(digits);
+    let (size, mut rest) = line.split_at_checked(digits).ok_or_else(broken)?;
     let size = Some(size)
         .filter(|digits| !digits.is_empty())
         .and_then(|digits| usize::from_str_radix(digits, 16).ok())
@@ -56,7 +56,10 @@ fn past_token(text: &str) -> Option<&str> {
     let length = text
         .find(|character: char| !token_character(character))
         .unwrap_or(text.len());
-    (length > 0).then(|| &text[length..])
+    if length == 0 {
+        return None;
+    }
+    text.get(length..)
 }
 
 /// `text` past the quoted string it opens with (RFC 9110 section 5.6.4);
@@ -75,7 +78,7 @@ fn past_quoted(text: &str) -> Option<&str> {
         } else if byte == b'\\' {
             escaped = true;
         } else if byte == b'"' {
-            return Some(&inner[at + 1..]);
+            return inner.get(at..).and_then(|quote| quote.strip_prefix('"'));
         }
     }
     None
@@ -100,7 +103,7 @@ mod tests {
             ("6;n=\"\"", 6),
             ("0;last=one", 0),
         ] {
-            assert_eq!(size(line).expect(line), read, "{line:?}");
+            assert_eq!(size(line), Ok(read), "{line:?}");
         }
     }
 
@@ -128,7 +131,9 @@ mod tests {
             "5;a=b;",
             "10000000000000000000000",
         ] {
-            let refused = size(line).expect_err(line);
+            let Err(refused) = size(line) else {
+                panic!("a size line {line:?} should be refused");
+            };
             assert_eq!(refused.io, None, "the peer's failure: {line:?}");
         }
     }

@@ -7,6 +7,7 @@
 //! body in memory, and every technology riding on HTTP gathered its
 //! Message to send it.
 
+use std::fmt;
 use std::io::{self, Write};
 
 use crate::NetError;
@@ -20,6 +21,15 @@ type Writing<'a, E> = Box<dyn FnOnce(&mut dyn Write) -> Result<(), E> + 'a>;
 pub struct Streamed<'a, E = NetError> {
     length: u64,
     writing: Writing<'a, E>,
+}
+
+impl<E> fmt::Debug for Streamed<'_, E> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Streamed")
+            .field("length", &self.length)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> Streamed<'a, NetError> {
@@ -91,7 +101,7 @@ impl Write for Within<'_> {
             ));
         }
         let written = self.sink.write(bytes)?;
-        self.left -= written as u64;
+        self.left = self.left.saturating_sub(written as u64);
         Ok(written)
     }
 
@@ -107,7 +117,9 @@ mod tests {
     #[test]
     fn a_held_body_is_written_whole_and_a_streamed_one_as_it_comes() {
         let mut sink = Vec::new();
-        Streamed::held(b"UNA").write(&mut sink).expect("held");
+        Streamed::held(b"UNA")
+            .write(&mut sink)
+            .expect("the held bytes should be written");
         let streamed: Streamed<'_, NetError> = Streamed::new(6, |sink| {
             for piece in [&b"UN"[..], b"B:+", b"."] {
                 sink.write_all(piece)
@@ -116,7 +128,7 @@ mod tests {
             Ok(())
         });
         assert_eq!(streamed.length(), 6);
-        streamed.write(&mut sink).expect("streamed");
+        streamed.write(&mut sink).expect("the body should stream");
         assert_eq!(sink, b"UNAUNB:+.");
     }
 
@@ -126,7 +138,9 @@ mod tests {
             sink.write_all(b"abc")
                 .map_err(|failed| NetError::from_io("short", &failed))
         });
-        let refused = short.write(&mut Vec::new()).expect_err("short");
+        let refused = short
+            .write(&mut Vec::new())
+            .expect_err("a body shorter than stated should be refused");
         assert!(
             refused.message.contains("2 bytes short of its 5"),
             "{refused}"
@@ -136,7 +150,9 @@ mod tests {
                 .map_err(|failed| NetError::from_io("long", &failed))
         });
         let mut sink = Vec::new();
-        let refused = long.write(&mut sink).expect_err("long");
+        let refused = long
+            .write(&mut sink)
+            .expect_err("a body longer than stated should be refused");
         assert!(refused.message.contains("runs on past"), "{refused}");
         assert_eq!(sink, b"", "not a byte past the length reaches the sink");
     }

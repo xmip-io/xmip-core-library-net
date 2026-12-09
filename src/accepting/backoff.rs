@@ -15,7 +15,9 @@ pub(super) struct Backoff(Option<Duration>);
 impl Backoff {
     /// An accept failed: wait, longer each time it fails again in a row.
     pub(super) fn failed(&mut self) {
-        let pause = self.0.map_or(PAUSES.0, |last| (last * 2).min(PAUSES.1));
+        let pause = self
+            .0
+            .map_or(PAUSES.0, |last| last.saturating_mul(2).min(PAUSES.1));
         self.0 = Some(pause);
         std::thread::sleep(pause);
     }

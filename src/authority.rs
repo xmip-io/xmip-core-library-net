@@ -61,6 +61,10 @@ pub fn parse(authority: &str) -> Result<(&str, Option<u16>), NetError> {
     if host.is_empty() {
         return Err(refused("names no host"));
     }
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "a ParseIntError says only that the text is no u16, which the refusal says"
+    )]
     let port = port
         .map(|port| {
             port.parse::<u16>()
@@ -108,17 +112,26 @@ mod tests {
     #[test]
     fn an_authority_is_a_host_and_an_optional_port() {
         assert_eq!(
-            parse("opa.example:8282").expect("read"),
+            parse("opa.example:8282").expect("the read should succeed"),
             ("opa.example", Some(8282))
         );
-        assert_eq!(parse("127.0.0.1").expect("read"), ("127.0.0.1", None));
-        assert_eq!(parse("[::1]:9000").expect("read"), ("::1", Some(9000)));
-        assert_eq!(parse("[::1]").expect("read"), ("::1", None));
+        assert_eq!(
+            parse("127.0.0.1").expect("the read should succeed"),
+            ("127.0.0.1", None)
+        );
+        assert_eq!(
+            parse("[::1]:9000").expect("the read should succeed"),
+            ("::1", Some(9000))
+        );
+        assert_eq!(
+            parse("[::1]").expect("the read should succeed"),
+            ("::1", None)
+        );
     }
 
     #[test]
     fn an_authority_that_is_not_one_is_refused_saying_why() {
-        let refused = |text: &str| parse(text).expect_err("refused").message;
+        let refused = |text: &str| parse(text).expect_err("the call should be refused").message;
 
         assert!(refused(":8181").contains("names no host"));
         assert!(refused("opa.example:agent").contains("a port that is not one"));

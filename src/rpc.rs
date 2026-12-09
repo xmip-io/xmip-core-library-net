@@ -55,7 +55,7 @@ pub fn notification(method: &str, params: &Value) -> Value {
 
 /// What one message read is: a request, answered, or a notification,
 /// never answered.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Incoming<'a> {
     /// A request: its `id`, a string or a number as the client gave it.
     Request {
@@ -113,6 +113,7 @@ pub fn incoming(message: &Value) -> Result<Incoming<'_>, Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn an_answer_and_a_refusal_carry_the_id_as_given_and_null_without_one() {
@@ -153,25 +154,25 @@ mod tests {
                 params: None
             })
         );
-        assert!(matches!(
+        assert_matches!(
             incoming(&odd),
             Ok(Incoming::Notification {
                 method: "ping",
                 params: Some(_)
             })
-        ));
+        );
     }
 
     #[test]
     fn what_is_no_request_is_refused_with_its_id_and_text_no_json_with_none() {
-        let refused =
-            incoming(&json!({"jsonrpc": "1.0", "id": 4, "method": "ping"})).expect_err("not 2.0");
+        let refused = incoming(&json!({"jsonrpc": "1.0", "id": 4, "method": "ping"}))
+            .expect_err("a version other than 2.0 should be refused");
 
         assert_eq!(refused["id"], 4);
         assert_eq!(refused["error"]["code"], code::INVALID_REQUEST);
-        assert!(incoming(&json!([1, 2])).is_err(), "an array is no request");
+        assert_matches!(incoming(&json!([1, 2])), Err(_), "an array is no request");
 
-        let unread = parse("{not json").expect_err("no JSON");
+        let unread = parse("{not json").expect_err("text that is not JSON should be refused");
 
         assert_eq!(unread["id"], Value::Null);
         assert_eq!(unread["error"]["code"], code::PARSE_ERROR);

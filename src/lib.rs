@@ -1,3 +1,12 @@
+// A Party's bytes and text are read here — a head, a reply code, HTTP/1.1,
+// HTTP/2 with HPACK, gRPC's framing, a frame, a target, an authority, a MAC
+// address and JSON-RPC's framings — so no count or index taken from them
+// wraps or panics; the tests' own made-up bytes are left to them.
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
+
 //! Network primitives the capabilities share, one copy of each: an address
 //! as a transport writes it ([`address`]), an authority as a URI writes it
 //! ([`authority`]), a network in prefix notation ([`Network`]), a hardware
@@ -27,7 +36,8 @@
 //! by its stop until it has heard ([`accepting`]); and a login
 //! a server is offered, with the check it is handed to admit one
 //! ([`login`]); JSON-RPC 2.0, its messages and both its framings, by a
-//! `Content-Length` header and one message a line (`rpc`, the `rpc` feature); on Windows, the one wait for an overlapped operation every
+//! `Content-Length` header and one message a line (`rpc`, the `rpc`
+//! feature); on Windows, the one wait for an overlapped operation every
 //! call into Windows here and a serial port's take (`system::overlapped`);
 //! an IEEE 802.15.4 interface of Linux's kernel, the one radio Thread,
 //! Zigbee and `WirelessHART` reach ([`ieee802154`]);
@@ -80,6 +90,8 @@ mod target;
 pub mod uri;
 pub mod watched;
 
+use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
 pub use connect::{RETRANSMISSION, Retransmission, connect, retransmission, retransmit_by};
 pub use endpoint::{Endpoint, Schemes};
 pub use network::Network;
@@ -91,6 +103,56 @@ pub use target::{PATH_SCHEME, Target, scheme_of};
 /// it, named for that protocol; every other ceiling on what a connection
 /// carries is this one.
 pub const MAX_BODY: usize = 64 * 1024 * 1024;
+
+/// The largest payload one UDP datagram carries over IPv4: 65,535 octets less
+/// the 20 of an IPv4 header and the 8 of a UDP header (RFC 791, RFC 768). A
+/// datagram is read into a buffer this large, so none is cut short.
+pub const MAX_DATAGRAM: usize = 65_507;
+
+/// Whether `error` is a read or a wait that ran out its time — `TimedOut`, or
+/// `WouldBlock`, which a socket's read timeout says on Unix — rather than a
+/// failure of the connection.
+#[must_use]
+pub fn timed_out(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
+}
+
+/// A `Mutex` taken whether or not it is poisoned. The values this crate's
+/// locks guard are kept whole between statements, so a lock a thread
+/// panicked under still guards a sound value, and its guard is taken as it
+/// is, here alone: xcore's `Locked`, which a Library does not depend on.
+pub(crate) trait Locked<T: ?Sized> {
+    /// The guard, waiting for the lock.
+    fn locked(&self) -> MutexGuard<'_, T>;
+}
+
+impl<T: ?Sized> Locked<T> for Mutex<T> {
+    fn locked(&self) -> MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// An `RwLock` read or written whether or not it is poisoned, as [`Locked`].
+pub(crate) trait ReadWriteLocked<T: ?Sized> {
+    /// A read guard, waiting for any writer.
+    fn read_locked(&self) -> RwLockReadGuard<'_, T>;
+
+    /// The write guard, waiting for every reader and writer.
+    fn write_locked(&self) -> RwLockWriteGuard<'_, T>;
+}
+
+impl<T: ?Sized> ReadWriteLocked<T> for RwLock<T> {
+    fn read_locked(&self) -> RwLockReadGuard<'_, T> {
+        self.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write_locked(&self) -> RwLockWriteGuard<'_, T> {
+        self.write().unwrap_or_else(PoisonError::into_inner)
+    }
+}
 
 /// Why text is not the address or network it was read as, why a connection
 /// did not give the answer asked of it, or why what a peer sent is not what
@@ -124,13 +186,13 @@ impl NetError {
     }
 }
 
-impl core::fmt::Display for NetError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl std::fmt::Display for NetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message)
     }
 }
 
-impl core::error::Error for NetError {}
+impl std::error::Error for NetError {}
 
 /// Bytes a peer sent that are not the encoding its protocol says: the
 /// peer's failure, never the connection's, so nothing retries it.

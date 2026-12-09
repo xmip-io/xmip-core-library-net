@@ -27,16 +27,19 @@ pub fn encode(text: &str, huffman: bool, out: &mut Vec<u8>) {
 pub fn decode(input: &[u8]) -> Result<(String, usize), Violation> {
     let coded = input.first().is_some_and(|&octet| octet & 0x80 != 0);
     let (length, at) = integer::decode(input, 7)?;
-    let end = at
-        .checked_add(length)
-        .filter(|&end| end <= input.len())
-        .ok_or_else(|| Violation::compression("the block ends inside a string"))?;
-    let raw = &input[at..end];
+    let truncated = || Violation::compression("the block ends inside a string");
+    let end = at.checked_add(length).ok_or_else(truncated)?;
+    let raw = input.get(at..end).ok_or_else(truncated)?;
     let bytes = if coded {
         huffman::decode(raw)?
     } else {
         raw.to_vec()
     };
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "the refusal says what is wrong; the bytes the error holds are the peer's, and \
+                  are not repeated"
+    )]
     let text = String::from_utf8(bytes)
         .map_err(|_| Violation::compression("a header string that is not UTF-8"))?;
     Ok((text, end))
@@ -45,6 +48,7 @@ pub fn decode(input: &[u8]) -> Result<(String, usize), Violation> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn a_string_is_its_length_and_its_octets_raw_or_coded() {
@@ -57,11 +61,11 @@ mod tests {
         assert_eq!(coded[0], 0x88);
         for wire in [raw, coded] {
             assert_eq!(
-                decode(&wire).expect("read"),
+                decode(&wire).expect("the read should succeed"),
                 ("custom-key".to_string(), wire.len())
             );
         }
-        assert!(decode(&[0x05, b'a']).is_err());
-        assert!(decode(&[0x01, 0xff]).is_err());
+        assert_matches!(decode(&[0x05, b'a']), Err(_));
+        assert_matches!(decode(&[0x01, 0xff]), Err(_));
     }
 }

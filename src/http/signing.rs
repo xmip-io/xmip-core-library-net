@@ -36,12 +36,7 @@ pub fn challenge(scope: &str, request: &Request, length: u64) -> Result<Vec<u8>,
         bodiless: false,
     };
     let (head, _) = framed(&message, length)?;
-    let mut challenge = Vec::with_capacity(scope.len() + 2 + head.len() + request.body.len());
-    challenge.extend_from_slice(scope.as_bytes());
-    challenge.extend_from_slice(b"\r\n");
-    challenge.extend_from_slice(head.as_bytes());
-    challenge.extend_from_slice(&request.body);
-    Ok(challenge)
+    Ok([scope.as_bytes(), b"\r\n", head.as_bytes(), &request.body].concat())
 }
 
 /// A challenge read back: the scope, and the request with what it holds of
@@ -77,10 +72,13 @@ pub fn read(challenge: &[u8]) -> Result<Signing, NetError> {
         .windows(2)
         .position(|pair| pair == b"\r\n")
         .ok_or_else(not)?;
-    let scope = core::str::from_utf8(&challenge[..at])
-        .map_err(|_| not())?
-        .to_string();
-    let mut rest = &challenge[at + 2..];
+    let (scope, rest) = challenge.split_at_checked(at).ok_or_else(not)?;
+    let mut rest = rest.strip_prefix(b"\r\n").ok_or_else(not)?;
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "a Utf8Error says only where the scope stops being text, which the refusal says"
+    )]
+    let scope = core::str::from_utf8(scope).map_err(|_| not())?.to_string();
     let mut request = read_request_head(&mut rest)?.ok_or_else(not)?;
     request.body = rest.to_vec();
     Ok(Signing { scope, request })
@@ -89,6 +87,7 @@ pub fn read(challenge: &[u8]) -> Result<Signing, NetError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn a_challenge_is_the_scope_the_head_as_written_and_the_held_body() {
@@ -97,8 +96,9 @@ mod tests {
             .header("Host", "sqs.local")
             .header("x-amz-date", "20260910T120000Z")
             .body(b"Action=SendMessage");
-        let challenge = challenge("eu-north-1/sqs", &request, 18).expect("written");
-        let text = String::from_utf8(challenge.clone()).expect("text");
+        let challenge =
+            challenge("eu-north-1/sqs", &request, 18).expect("the write should succeed");
+        let text = String::from_utf8(challenge.clone()).expect("the bytes should be text");
         assert!(
             text.starts_with(
                 "eu-north-1/sqs\r\nPOST /orders?Action=SendMessage HTTP/1.1\r\nHost: sqs.local\r\n"
@@ -109,7 +109,7 @@ mod tests {
             text.ends_with("Content-Length: 18\r\n\r\nAction=SendMessage"),
             "{text}"
         );
-        let read = read(&challenge).expect("read");
+        let read = read(&challenge).expect("the read should succeed");
         assert_eq!(read.scope, "eu-north-1/sqs");
         assert_eq!(read.request.target(), request.target());
         assert_eq!(
@@ -123,14 +123,12 @@ mod tests {
     #[test]
     fn a_body_sent_as_it_is_read_is_carried_by_its_length_alone() {
         let head = Request::new("PUT", "/probe/in.edi").header("Host", "blob.local");
-        let read = read(&challenge("", &head, 4096).expect("written")).expect("read");
+        let read = read(&challenge("", &head, 4096).expect("the write should succeed"))
+            .expect("the read should succeed");
         assert_eq!((read.scope.as_str(), read.length()), ("", 4096));
         assert_eq!(read.request.body, b"");
-        assert!(
-            challenge("a\r\nb", &head, 0).is_err(),
-            "a scope is one line"
-        );
-        assert!(super::read(b"no line").is_err());
-        assert!(super::read(b"scope\r\n").is_err(), "no head");
+        assert_matches!(challenge("a\r\nb", &head, 0), Err(_), "a scope is one line");
+        assert_matches!(super::read(b"no line"), Err(_));
+        assert_matches!(super::read(b"scope\r\n"), Err(_), "no head");
     }
 }

@@ -66,22 +66,20 @@ impl Decoder {
         let mut fields = Vec::new();
         let mut size = 0usize;
         let mut field_seen = false;
-        let mut at = 0;
-        while at < block.len() {
-            let rest = &block[at..];
-            let first = rest[0];
+        let mut rest = block;
+        while let Some(&first) = rest.first() {
             if first & 0xe0 == 0x20 {
                 if field_seen {
                     return Err(Violation::compression(
                         "a table size update after the first field",
                     ));
                 }
-                at += self.size_update(rest)?;
+                rest = past(rest, self.size_update(rest)?)?;
                 continue;
             }
             field_seen = true;
             let (field, used) = self.field(rest)?;
-            at += used;
+            rest = past(rest, used)?;
             size = size.saturating_add(cost(&field.0, &field.1));
             if size <= most {
                 fields.push((field.0.into_owned(), field.1.into_owned()));
@@ -99,7 +97,11 @@ impl Decoder {
     /// is indexed, and the octets it took; a field with incremental
     /// indexing (01) is added to the table on the way.
     fn field<'a>(&'a mut self, input: &[u8]) -> Result<(Field<'a>, usize), Violation> {
-        let first = input[0];
+        let Some(&first) = input.first() else {
+            return Err(Violation::compression(
+                "a header block that ends before a field",
+            ));
+        };
         if first & 0x80 != 0 {
             let (index, used) = integer::decode(input, 7)?;
             let (name, value) = self.table.get(index)?;
@@ -137,17 +139,26 @@ impl Decoder {
         input: &[u8],
         prefix: u8,
     ) -> Result<(Cow<'_, str>, String, usize), Violation> {
-        let (index, mut at) = integer::decode(input, prefix)?;
+        let (index, used) = integer::decode(input, prefix)?;
+        let mut rest = past(input, used)?;
         let name = if index == 0 {
-            let (name, used) = literal::decode(&input[at..])?;
-            at += used;
+            let (name, used) = literal::decode(rest)?;
+            rest = past(rest, used)?;
             Cow::Owned(name)
         } else {
             Cow::Borrowed(self.table.get(index)?.0)
         };
-        let (value, used) = literal::decode(&input[at..])?;
-        Ok((name, value, at + used))
+        let (value, used) = literal::decode(rest)?;
+        rest = past(rest, used)?;
+        Ok((name, value, input.len().saturating_sub(rest.len())))
     }
+}
+
+/// `input` past the `used` octets a representation took.
+fn past(input: &[u8], used: usize) -> Result<&[u8], Violation> {
+    input
+        .get(used..)
+        .ok_or_else(|| Violation::compression("a representation past the header block's end"))
 }
 
 /// A field as it is read: borrowed from the table, or owned where the
@@ -157,12 +168,15 @@ type Field<'a> = (Cow<'a, str>, Cow<'a, str>);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     /// Every field of `block`, under no limit.
     fn all(decoder: &mut Decoder, block: &[u8]) -> Result<Vec<(String, String)>, Violation> {
         match decoder.decode(block, usize::MAX)? {
             Decoded::Fields(fields) => Ok(fields),
-            Decoded::Over(size) => panic!("{size} octets over no limit"),
+            Decoded::Over(size) => Err(Violation::compression(format!(
+                "{size} octets over no limit"
+            ))),
         }
     }
 
@@ -170,13 +184,13 @@ mod tests {
     fn a_size_update_goes_first_and_stays_under_the_limit() {
         let mut decoder = Decoder::new(4096);
         // 0x3f 0xe1 0x1f: a size update to 4096.
-        assert!(all(&mut decoder, &[0x3f, 0xe1, 0x1f, 0x82]).is_ok());
-        assert!(all(&mut decoder, &[0x20]).is_ok());
+        assert_matches!(all(&mut decoder, &[0x3f, 0xe1, 0x1f, 0x82]), Ok(_));
+        assert_matches!(all(&mut decoder, &[0x20]), Ok(_));
         assert_eq!(decoder.table().max_size(), 0);
-        assert!(all(&mut decoder, &[0x82, 0x20]).is_err());
-        assert!(all(&mut decoder, &[0x3f, 0xe2, 0x1f]).is_err());
-        assert!(all(&mut decoder, &[0x80]).is_err());
-        assert!(all(&mut decoder, &[0xbe]).is_err());
+        assert_matches!(all(&mut decoder, &[0x82, 0x20]), Err(_));
+        assert_matches!(all(&mut decoder, &[0x3f, 0xe2, 0x1f]), Err(_));
+        assert_matches!(all(&mut decoder, &[0x80]), Err(_));
+        assert_matches!(all(&mut decoder, &[0xbe]), Err(_));
     }
 
     /// A literal with incremental indexing of a new name `x`, its value
@@ -195,12 +209,15 @@ mod tests {
         let mut block = indexed_entry(4000);
         block.resize(block.len() + 250_000, 0xbe);
         let mut decoder = Decoder::new(4096);
-        let Decoded::Over(size) = decoder.decode(&block, 64 * 1024).expect("decoded") else {
+        let Decoded::Over(size) = decoder
+            .decode(&block, 64 * 1024)
+            .expect("the input should decode")
+        else {
             panic!("a gigabyte within 64 KiB");
         };
         assert_eq!(size, 250_001 * (1 + 4000 + 32));
         // The table kept in step: the entry is there for the next block.
-        let next = all(&mut decoder, &[0xbe]).expect("in step");
+        let next = all(&mut decoder, &[0xbe]).expect("the decoder should stay in step");
         assert_eq!(next, [("x".to_string(), "v".repeat(4000))]);
     }
 
@@ -208,15 +225,20 @@ mod tests {
     fn a_list_at_its_limit_is_kept_and_one_octet_over_is_not() {
         // :method GET is 7 + 3 + 32 = 42 octets.
         let mut decoder = Decoder::new(4096);
-        let kept = decoder.decode(&[0x82, 0x82], 84).expect("decoded");
+        let kept = decoder
+            .decode(&[0x82, 0x82], 84)
+            .expect("the input should decode");
         assert_eq!(
             kept,
             Decoded::Fields(vec![(":method".into(), "GET".into()); 2])
         );
-        let over = decoder.decode(&[0x82, 0x82], 83).expect("decoded");
+        let over = decoder
+            .decode(&[0x82, 0x82], 83)
+            .expect("the input should decode");
         assert_eq!(over, Decoded::Over(84));
-        assert!(
-            decoder.decode(&[0x82, 0x80], 10).is_err(),
+        assert_matches!(
+            decoder.decode(&[0x82, 0x80], 10),
+            Err(_),
             "still checked when over"
         );
     }

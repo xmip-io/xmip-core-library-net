@@ -2,9 +2,14 @@
 //! process runs as: the token a client lent read on the thread standing in
 //! for it, this process's own token, the account a security identifier
 //! names, and the identifier of an account named.
-#![allow(unsafe_code)]
+#![expect(
+    unsafe_code,
+    reason = "tokens and accounts are read through Windows' security C interface"
+)]
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
+
+use crate::NetError;
 
 /// The calling thread's impersonation token, as a pipe's client lent it:
 /// the security identifier of its user and the level it was lent at
@@ -14,12 +19,14 @@ use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
 /// # Errors
 ///
 /// Where the thread impersonates nobody, or Windows does not say.
-pub(crate) fn impersonated() -> Result<(Vec<u32>, i32), String> {
+pub(crate) fn impersonated() -> Result<(Vec<u32>, i32), NetError> {
     use windows_sys::Win32::Security::TOKEN_QUERY;
     use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
     let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: takes nothing; a pseudo-handle needs no closing.
+    let thread = unsafe { GetCurrentThread() };
     // SAFETY: the current thread's pseudo-handle, and a place for the token.
-    if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &raw mut token) } == 0 {
+    if unsafe { OpenThreadToken(thread, TOKEN_QUERY, 1, &raw mut token) } == 0 {
         return Err(unknown("the thread holds no caller's token"));
     }
     let read = user_and_level(token);
@@ -34,12 +41,14 @@ pub(crate) fn impersonated() -> Result<(Vec<u32>, i32), String> {
 /// # Errors
 ///
 /// Where Windows does not say.
-pub(crate) fn running_as() -> Result<Vec<u32>, String> {
+pub(crate) fn running_as() -> Result<Vec<u32>, NetError> {
     use windows_sys::Win32::Security::TOKEN_QUERY;
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: takes nothing; a pseudo-handle needs no closing.
+    let process = unsafe { GetCurrentProcess() };
     // SAFETY: the current process's pseudo-handle, and a place for the token.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) } == 0 {
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut token) } == 0 {
         return Err(unknown("this process's token does not open"));
     }
     let read = user(token);
@@ -48,7 +57,7 @@ pub(crate) fn running_as() -> Result<Vec<u32>, String> {
     read
 }
 
-fn user_and_level(token: HANDLE) -> Result<(Vec<u32>, i32), String> {
+fn user_and_level(token: HANDLE) -> Result<(Vec<u32>, i32), NetError> {
     use windows_sys::Win32::Security::{GetTokenInformation, TokenImpersonationLevel};
     let sid = user(token)?;
     let mut level = 0i32;
@@ -70,7 +79,7 @@ fn user_and_level(token: HANDLE) -> Result<(Vec<u32>, i32), String> {
 }
 
 /// The security identifier of the user `token` names.
-fn user(token: HANDLE) -> Result<Vec<u32>, String> {
+fn user(token: HANDLE) -> Result<Vec<u32>, NetError> {
     use windows_sys::Win32::Security::{GetLengthSid, GetTokenInformation, TOKEN_USER, TokenUser};
     let mut size = 0u32;
     // SAFETY: a null buffer of size 0 asks only for the size.
@@ -89,16 +98,18 @@ fn user(token: HANDLE) -> Result<Vec<u32>, String> {
     if read == 0 {
         return Err(unknown("the caller's token names no user"));
     }
-    // SAFETY: Windows wrote a TOKEN_USER at the start of `user`, and the
-    // identifier it points at lies within it, `GetLengthSid` bytes long.
-    let sid = unsafe {
-        let sid = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
-        let length = GetLengthSid(sid) as usize;
-        let mut words = vec![0u32; length.div_ceil(4)];
+    // SAFETY: Windows wrote a TOKEN_USER at the start of `user`, aligned
+    // for it as a `u64` buffer is.
+    let sid = unsafe { (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    // SAFETY: `sid` points at the identifier Windows wrote within `user`.
+    let length = unsafe { GetLengthSid(sid) } as usize;
+    let mut words = vec![0u32; length.div_ceil(4)];
+    // SAFETY: the identifier lies within `user`, `length` bytes long;
+    // `words` has room for them and is apart from it.
+    unsafe {
         std::ptr::copy_nonoverlapping(sid.cast::<u8>(), words.as_mut_ptr().cast::<u8>(), length);
-        words
-    };
-    Ok(sid)
+    }
+    Ok(words)
 }
 
 /// The level a client lends its token at to be identified and nothing
@@ -110,7 +121,7 @@ pub const IDENTIFICATION: i32 = windows_sys::Win32::Security::SecurityIdentifica
 /// # Errors
 ///
 /// Where Windows knows no account by it.
-pub(crate) fn account_name(sid: &[u32]) -> Result<String, String> {
+pub(crate) fn account_name(sid: &[u32]) -> Result<String, NetError> {
     use windows_sys::Win32::Security::LookupAccountSidW;
     let pointer = sid.as_ptr().cast_mut().cast();
     let (mut name_size, mut domain_size, mut kind) = (0u32, 0u32, 0i32);
@@ -143,8 +154,16 @@ pub(crate) fn account_name(sid: &[u32]) -> Result<String, String> {
     if named == 0 {
         return Err(unknown("no account has the caller's identifier"));
     }
-    let name = String::from_utf16_lossy(&name[..name_size as usize]);
-    let domain = String::from_utf16_lossy(&domain[..domain_size as usize]);
+    let (Some(name), Some(domain)) = (
+        name.get(..name_size as usize),
+        domain.get(..domain_size as usize),
+    ) else {
+        return Err(NetError::new(
+            "Windows named the account past the room it was given",
+        ));
+    };
+    let name = String::from_utf16_lossy(name);
+    let domain = String::from_utf16_lossy(domain);
     Ok(if domain.is_empty() {
         name
     } else {
@@ -158,10 +177,10 @@ pub(crate) fn account_name(sid: &[u32]) -> Result<String, String> {
 /// # Errors
 ///
 /// Where Windows knows no account or group by that name, in words.
-pub(crate) fn account_sid(name: &str) -> Result<String, String> {
+pub(crate) fn account_sid(name: &str) -> Result<String, NetError> {
     use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows_sys::Win32::Security::LookupAccountNameW;
-    let wide = codec::wide::encode(name).map_err(|error| error.to_string())?;
+    let wide = codec::wide::encode(name)?;
     let (mut sid_size, mut domain_size, mut kind) = (0u32, 0u32, 0i32);
     // SAFETY: `wide` ends in NUL; null buffers of size 0 ask only for sizes.
     unsafe {
@@ -190,10 +209,10 @@ pub(crate) fn account_sid(name: &str) -> Result<String, String> {
         )
     };
     if found == 0 {
-        return Err(format!(
+        return Err(NetError::new(format!(
             "Windows knows no account or group called \"{name}\": {}",
             std::io::Error::last_os_error()
-        ));
+        )));
     }
     let mut text: windows_sys::core::PWSTR = std::ptr::null_mut();
     // SAFETY: `sid` holds the identifier Windows wrote; `text` receives a
@@ -201,21 +220,26 @@ pub(crate) fn account_sid(name: &str) -> Result<String, String> {
     if unsafe { ConvertSidToStringSidW(sid.as_mut_ptr().cast(), &raw mut text) } == 0 {
         return Err(unknown("the identifier has no text"));
     }
-    // SAFETY: Windows wrote a NUL-terminated string at `text`, alive until
-    // it is freed below; it is read up to its NUL and no further.
-    let written = unsafe {
-        let mut length = 0;
-        while *text.add(length) != 0 {
-            length += 1;
+    let mut length = 0usize;
+    loop {
+        // SAFETY: Windows wrote a NUL-terminated string at `text`, alive
+        // until it is freed below; it is read up to its NUL and no further.
+        let character = unsafe { *text.wrapping_add(length) };
+        if character == 0 {
+            break;
         }
-        codec::wide::decode_lossy(std::slice::from_raw_parts(text, length))
-    };
+        length = length.saturating_add(1);
+    }
+    // SAFETY: the `length` characters before the NUL, alive until freed
+    // below, and read before then.
+    let characters = unsafe { std::slice::from_raw_parts(text, length) };
+    let written = codec::wide::decode_lossy(characters);
     // SAFETY: allocated by ConvertSidToStringSidW, freed once.
     unsafe { LocalFree(text.cast()) };
     Ok(written)
 }
 
 /// Windows' last error, as a refusal saying `what`.
-fn unknown(what: &str) -> String {
-    format!("{what}: {}", std::io::Error::last_os_error())
+fn unknown(what: &str) -> NetError {
+    NetError::new(format!("{what}: {}", std::io::Error::last_os_error()))
 }

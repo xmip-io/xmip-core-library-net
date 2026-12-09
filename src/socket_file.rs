@@ -121,6 +121,11 @@ struct Lock {
 impl Drop for Lock {
     fn drop(&mut self) {
         if identity(&self.path).ok().flatten() == Some(self.id) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "a drop cannot fail; a lock file left behind is opened and locked again \
+                          by the next start"
+            )]
             let _ = std::fs::remove_file(&self.path);
         }
     }
@@ -148,6 +153,11 @@ impl Drop for Claim {
     fn drop(&mut self) {
         let found = identity(&self.path).ok().flatten();
         if found.is_some() && found == self.own {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "a drop cannot fail; a file left behind is found stale by the next \
+                          start and removed"
+            )]
             let _ = std::fs::remove_file(&self.path);
         }
     }
@@ -327,6 +337,7 @@ fn what(found: FileType) -> &'static str {
 mod tests {
     use super::*;
     use file::temporary::Folder;
+    use std::assert_matches;
     use std::io::{Read, Write};
     use std::sync::{Arc, Barrier};
 
@@ -334,39 +345,49 @@ mod tests {
     fn an_ordinary_file_at_the_path_is_refused_and_kept() {
         let folder = Folder::new("net-ordinary");
         let path = folder.join("in.sock");
-        std::fs::write(&path, b"kept").expect("an ordinary file");
-        let refused = SocketFile::bind(&path).expect_err("refused");
+        std::fs::write(&path, b"kept").expect("an ordinary file should be made");
+        let refused = SocketFile::bind(&path).expect_err("the call should be refused");
         assert_eq!(refused.kind(), ErrorKind::AlreadyExists, "{refused}");
         assert!(
             refused.to_string().contains("an ordinary file"),
             "{refused}"
         );
-        assert_eq!(std::fs::read(&path).expect("still there"), b"kept");
+        assert_eq!(
+            std::fs::read(&path).expect("the file should still be there"),
+            b"kept"
+        );
 
         // A listener whose socket was replaced by another's file leaves
         // that file where it is as it goes.
         let other = folder.join("other.sock");
-        let bound = SocketFile::bind(&other).expect("bound");
-        std::fs::remove_file(&other).expect("its socket taken away");
-        std::fs::write(&other, b"someone else's").expect("a file in its place");
+        let bound = SocketFile::bind(&other).expect("it should bind");
+        std::fs::remove_file(&other).expect("its socket should be taken away");
+        std::fs::write(&other, b"someone else's").expect("a file should be made in its place");
         drop(bound);
-        assert_eq!(std::fs::read(&other).expect("kept"), b"someone else's");
+        assert_eq!(
+            std::fs::read(&other).expect("the other file should be kept"),
+            b"someone else's"
+        );
     }
 
     #[test]
     fn a_socket_something_answers_on_is_refused_and_still_answers() {
         let folder = Folder::new("net-answers");
         let path = folder.join("in.sock");
-        let answering = UnixListener::bind(&path).expect("something listens");
-        let refused = SocketFile::bind(&path).expect_err("refused");
+        let answering = UnixListener::bind(&path).expect("something should listen");
+        let refused = SocketFile::bind(&path).expect_err("the call should be refused");
         assert_eq!(refused.kind(), ErrorKind::AddrInUse, "{refused}");
         // Its probe is one connection the listener takes; the next is ours.
-        drop(answering.accept().expect("the probe"));
-        let mut client = UnixStream::connect(&path).expect("it still answers");
-        client.write_all(b"x").expect("written");
-        let (mut served, _) = answering.accept().expect("accepted");
+        drop(answering.accept().expect("the probe should be accepted"));
+        let mut client = UnixStream::connect(&path).expect("it should still answer");
+        client.write_all(b"x").expect("the write should succeed");
+        let (mut served, _) = answering
+            .accept()
+            .expect("the connection should be accepted");
         let mut byte = [0u8; 1];
-        served.read_exact(&mut byte).expect("read");
+        served
+            .read_exact(&mut byte)
+            .expect("the read should succeed");
         assert_eq!(byte, *b"x");
     }
 
@@ -374,34 +395,61 @@ mod tests {
     fn a_stale_socket_nobody_answers_is_replaced() {
         let folder = Folder::new("net-stale");
         let path = folder.join("in.sock");
-        drop(UnixListener::bind(&path).expect("a socket nobody listens on now"));
-        assert!(path.exists(), "the socket file stays behind");
-        let bound = SocketFile::bind(&path).expect("the stale one replaced");
-        let mut client = UnixStream::connect(&path).expect("it answers");
-        client.write_all(b"y").expect("written");
-        let (mut served, _) = bound.listener().accept().expect("accepted");
+        drop(UnixListener::bind(&path).expect("a socket nobody listens on should be made"));
+        assert_matches!(
+            std::fs::exists(&path),
+            Ok(true),
+            "the socket file stays behind"
+        );
+        let bound = SocketFile::bind(&path).expect("the stale one should be replaced");
+        let mut client = UnixStream::connect(&path).expect("it should answer");
+        client.write_all(b"y").expect("the write should succeed");
+        let (mut served, _) = bound
+            .listener()
+            .accept()
+            .expect("the connection should be accepted");
         let mut byte = [0u8; 1];
-        served.read_exact(&mut byte).expect("read");
+        served
+            .read_exact(&mut byte)
+            .expect("the read should succeed");
         assert_eq!(byte, *b"y");
         drop(bound);
-        assert!(!path.exists(), "its own socket goes with it");
-        assert!(!folder.join("in.sock.lock").exists(), "and its lock file");
+        assert_matches!(
+            std::fs::exists(&path),
+            Ok(false),
+            "its own socket goes with it"
+        );
+        assert_matches!(
+            std::fs::exists(folder.join("in.sock.lock")),
+            Ok(false),
+            "and its lock file"
+        );
     }
 
     #[test]
     fn a_bind_and_its_release_leave_no_lock_file() {
         let folder = Folder::new("net-released");
-        let bound = SocketFile::bind(&folder.join("in.sock")).expect("bound");
-        assert!(
-            folder.join("in.sock.lock").exists(),
+        let bound = SocketFile::bind(&folder.join("in.sock")).expect("it should bind");
+        assert_matches!(
+            std::fs::exists(folder.join("in.sock.lock")),
+            Ok(true),
             "held while it listens"
         );
         drop(bound);
-        let made = crate::pipe::Listener::bind(&folder.join("in.pipe"), &[]).expect("made");
-        assert!(folder.join("in.pipe.lock").exists(), "held while it waits");
+        let made =
+            crate::pipe::Listener::bind(&folder.join("in.pipe"), &[]).expect("it should be made");
+        assert_matches!(
+            std::fs::exists(folder.join("in.pipe.lock")),
+            Ok(true),
+            "held while it waits"
+        );
         drop(made);
         for left in ["in.sock", "in.sock.lock", "in.pipe", "in.pipe.lock"] {
-            assert!(!folder.join(left).exists(), "{left} is left behind");
+            assert_matches!(
+                std::fs::exists(folder.join(left)),
+                Ok(false),
+                "{left} is left behind"
+            );
         }
     }
 
@@ -410,18 +458,20 @@ mod tests {
     /// file, and a second start claims the path anew; only then does the
     /// early start take the lock it opened.
     fn raced<L>(path: &Path, kind: Kind, bind: impl Fn(&Path) -> std::io::Result<L>) {
-        let first = bind(path).expect("the first binds");
+        let first = bind(path).expect("the first should bind");
         let lock = beside(path);
-        let early = opened(&lock).expect("the early start opens the lock");
+        let early = opened(&lock).expect("the early start should open the lock");
         drop(first);
-        let second = bind(path).expect("the second binds");
-        let unlinked = taken(early, path, &lock).expect("its lock taken");
-        assert!(
-            unlinked.is_none(),
+        let second = bind(path).expect("the second should bind");
+        let unlinked = taken(early, path, &lock).expect("its lock should be taken");
+        assert_matches!(
+            unlinked,
+            None,
             "a lock on a removed file was held for {}",
             path.display()
         );
-        let again = claimed(path, kind).expect_err("the second holds the path");
+        let again = claimed(path, kind)
+            .expect_err("the second should be refused while the first holds the path");
         assert_eq!(again.kind(), ErrorKind::AddrInUse, "{again}");
         assert!(
             again.to_string().contains("another listener holds"),
@@ -442,7 +492,11 @@ mod tests {
             });
         }
         for left in ["in.sock", "in.sock.lock", "in.pipe", "in.pipe.lock"] {
-            assert!(!folder.join(left).exists(), "{left} is left behind");
+            assert_matches!(
+                std::fs::exists(folder.join(left)),
+                Ok(false),
+                "{left} is left behind"
+            );
         }
     }
 
@@ -462,18 +516,27 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .into_iter()
-            .map(|start| start.join().expect("a start ends"))
+            .map(|start| start.join().expect("a start should end"))
             .collect();
         let (one, refused): (Vec<_>, Vec<_>) = bound.into_iter().partition(Result::is_ok);
         assert_eq!(one.len(), 1, "{refused:?}");
         for refusal in refused {
-            let refusal = refusal.expect_err("refused");
+            let refusal = refusal.expect_err("the call should be refused");
             assert_eq!(refusal.kind(), ErrorKind::AddrInUse, "{refusal}");
         }
         // None of the seven asked the one that bound: nothing waits on it.
-        let one = one.into_iter().next().expect("one").expect("bound");
-        one.listener().set_nonblocking(true).expect("not blocking");
-        let queued = one.listener().accept().expect_err("nothing queued");
+        let one = one
+            .into_iter()
+            .next()
+            .expect("the first should be there")
+            .expect("it should bind");
+        one.listener()
+            .set_nonblocking(true)
+            .expect("non-blocking should be set");
+        let queued = one
+            .listener()
+            .accept()
+            .expect_err("an accept with nothing queued should fail");
         assert_eq!(queued.kind(), ErrorKind::WouldBlock, "{queued}");
     }
 
@@ -481,7 +544,7 @@ mod tests {
     fn a_refusal_in_the_system_s_own_words_names_the_path() {
         let folder = Folder::new("net-words");
         let path = folder.join("missing").join("in.sock");
-        let refused = SocketFile::bind(&path).expect_err("no folder");
+        let refused = SocketFile::bind(&path).expect_err("a missing folder should be refused");
         assert_eq!(refused.kind(), ErrorKind::NotFound, "{refused}");
         assert!(
             refused.to_string().contains(&path.display().to_string()),
@@ -493,15 +556,17 @@ mod tests {
     fn an_ordinary_file_where_a_fifo_goes_is_refused_and_kept() {
         let folder = Folder::new("net-fifo");
         let path = folder.join("in.pipe");
-        std::fs::write(&path, b"kept").expect("an ordinary file");
+        std::fs::write(&path, b"kept").expect("an ordinary file should be made");
         let refused = crate::pipe::Listener::bind(&path, &[])
-            .err()
-            .expect("refused");
+            .expect_err("an ordinary file where a FIFO goes should be refused");
         assert_eq!(refused.kind(), ErrorKind::AlreadyExists, "{refused}");
         assert!(
             refused.to_string().contains("an ordinary file"),
             "{refused}"
         );
-        assert_eq!(std::fs::read(&path).expect("still there"), b"kept");
+        assert_eq!(
+            std::fs::read(&path).expect("the file should still be there"),
+            b"kept"
+        );
     }
 }

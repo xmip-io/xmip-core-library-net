@@ -15,6 +15,7 @@
 //! monotonic reading, and a test steps that Clock past the silence with no
 //! sleep.
 
+use std::fmt;
 use std::io::{ErrorKind, Read, Write};
 use std::time::Duration;
 
@@ -50,13 +51,24 @@ impl<R, E, N: Fn() -> i128> Watched<R, E, N> {
     }
 }
 
+/// The connection and its watch; `ending` and `now` are the caller's
+/// closures, and say nothing printed.
+impl<R: fmt::Debug, E, N> fmt::Debug for Watched<R, E, N> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Watched")
+            .field("reading", &self.reading)
+            .field("silence", &self.silence)
+            .field("heard", &self.heard)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<R: Read, E: Fn() -> bool, N: Fn() -> i128> Read for Watched<R, E, N> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         loop {
             match self.reading.read(buffer) {
-                Err(error)
-                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
-                {
+                Err(error) if crate::timed_out(&error) => {
                     if (self.ending)() {
                         return Err(ErrorKind::ConnectionAborted.into());
                     }
@@ -141,7 +153,10 @@ mod tests {
             || clock.monotonic_nanos(),
         );
         let mut buffer = [0u8; 8];
-        assert_eq!(watched.read(&mut buffer).expect("read"), 3);
+        assert_eq!(
+            watched.read(&mut buffer).expect("the read should succeed"),
+            3
+        );
         assert_eq!(&buffer[..3], b"abc");
     }
 
@@ -157,7 +172,9 @@ mod tests {
             clock.monotonic_nanos()
         });
         let mut buffer = [0u8; 8];
-        let ended = watched.read(&mut buffer).expect_err("ended");
+        let ended = watched
+            .read(&mut buffer)
+            .expect_err("a read past the end should fail");
         assert_eq!(ended.kind(), ErrorKind::ConnectionAborted);
         assert_eq!(looked.get(), 3);
     }
@@ -172,14 +189,21 @@ mod tests {
         let mut heard = Watched::new(slow(&clock, 2, beat), || false, || clock.monotonic_nanos());
         heard.silence = Some(silence);
         let mut buffer = [0u8; 8];
-        assert_eq!(heard.read(&mut buffer).expect("heard within"), 3);
+        assert_eq!(
+            heard
+                .read(&mut buffer)
+                .expect("the peer should be heard within the silence"),
+            3
+        );
         assert_eq!(heard.heard, clock.monotonic_nanos(), "heard as it read");
 
         // Silent through three waits: its thirty seconds passed at the third.
         let mut silent = Watched::new(slow(&clock, 9, beat), || false, || clock.monotonic_nanos());
         silent.silence = Some(silence);
         let began = clock.monotonic_nanos();
-        let fell = silent.read(&mut buffer).expect_err("silent");
+        let fell = silent
+            .read(&mut buffer)
+            .expect_err("a silent peer should time out");
         assert_eq!(fell.kind(), ErrorKind::TimedOut);
         assert_eq!(
             clock.monotonic_nanos() - began,

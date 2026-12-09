@@ -38,7 +38,7 @@ impl Window {
                 format!("{octets} octets against a window of {}", self.0),
             ));
         }
-        self.0 -= octets;
+        self.0 = self.0.saturating_sub(octets);
         Ok(())
     }
 
@@ -62,7 +62,8 @@ impl Window {
     ///
     /// A `FLOW_CONTROL_ERROR` where it would pass 2^31 - 1.
     pub fn shift(&mut self, delta: i64) -> Result<(), Violation> {
-        let moved = self.0 + delta;
+        // A sum past `i64` is past 2^31 - 1 too, and refused as one.
+        let moved = self.0.saturating_add(delta);
         if moved > i64::from(MAX_STREAM_ID) {
             return Err(Violation::new(
                 ErrorCode::FlowControl,
@@ -81,18 +82,29 @@ mod tests {
     #[test]
     fn a_window_is_taken_given_back_and_never_overrun() {
         let mut window = Window::new(10);
-        window.take(10).expect("all of it");
+        window.take(10).expect("all of the window should be taken");
         assert_eq!(window.available(), 0);
         assert_eq!(
-            window.take(1).expect_err("overrun").code,
+            window
+                .take(1)
+                .expect_err("a take past the window should be refused")
+                .code,
             ErrorCode::FlowControl
         );
-        window.grant(4).expect("granted");
+        window.grant(4).expect("the grant should be accepted");
         assert_eq!(window.available(), 4);
-        assert_eq!(window.grant(0).expect_err("zero").code, ErrorCode::Protocol);
+        assert_eq!(
+            window
+                .grant(0)
+                .expect_err("a grant of zero should be refused")
+                .code,
+            ErrorCode::Protocol
+        );
         let mut full = Window::new(MAX_STREAM_ID);
         assert_eq!(
-            full.grant(1).expect_err("over").code,
+            full.grant(1)
+                .expect_err("what is over the limit should be refused")
+                .code,
             ErrorCode::FlowControl
         );
     }
@@ -100,10 +112,10 @@ mod tests {
     #[test]
     fn a_smaller_initial_window_can_take_a_stream_below_zero() {
         let mut window = Window::new(100);
-        window.take(80).expect("taken");
-        window.shift(-50).expect("shifted");
+        window.take(80).expect("it should be taken");
+        window.shift(-50).expect("the shift should be accepted");
         assert_eq!(window.available(), 0);
-        window.grant(40).expect("granted");
+        window.grant(40).expect("the grant should be accepted");
         assert_eq!(window.available(), 10);
     }
 }

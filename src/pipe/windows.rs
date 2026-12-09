@@ -25,16 +25,18 @@
 //! `crate::system::pipe`; this file writes none.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::io::{Read, Write};
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use std::os::windows::ffi::OsStrExt;
 
 use codec::wide::Wide;
 
+use crate::Locked;
 use crate::system::overlapped::Event;
 use crate::system::pipe::{account, client, instance, io};
 
@@ -67,7 +69,7 @@ const KEPT_NAMES: usize = 1024;
 
 /// The names of the accounts that connected, by the identifier each token
 /// proved ([`Stream::caller`]).
-static NAMES: OnceLock<Mutex<HashMap<Vec<u32>, String>>> = OnceLock::new();
+static NAMES: LazyLock<Mutex<HashMap<Vec<u32>, String>>> = LazyLock::new(Mutex::default);
 
 /// The security descriptor of a pipe `admit` names the accounts and groups
 /// of beside [`OPENERS`], in SDDL.
@@ -78,7 +80,7 @@ static NAMES: OnceLock<Mutex<HashMap<Vec<u32>, String>>> = OnceLock::new();
 pub fn openers(admit: &[String]) -> Result<String, String> {
     let mut sddl = OPENERS.to_string();
     for name in admit {
-        let sid = account::account_sid(name)?;
+        let sid = account::account_sid(name).map_err(|refused| refused.message)?;
         sddl.push_str("(A;;");
         sddl.push_str(ADMITTED);
         sddl.push_str(";;;");
@@ -96,7 +98,9 @@ pub fn openers(admit: &[String]) -> Result<String, String> {
 ///
 /// Where Windows does not say.
 pub fn running_as() -> Result<String, String> {
-    account::account_name(&account::running_as()?)
+    account::running_as()
+        .and_then(|sid| account::account_name(&sid))
+        .map_err(|refused| refused.message)
 }
 
 /// The made end, waiting for a connection: the instance a client reaches
@@ -106,6 +110,15 @@ pub struct Listener {
     wide: Wide,
     descriptor: instance::Descriptor,
     next: Mutex<(OwnedHandle, Event)>,
+}
+
+impl fmt::Debug for Listener {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Listener")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Listener {
@@ -146,11 +159,14 @@ impl Listener {
     /// `TimedOut` where no client came within `within`; the pipe's own
     /// failure.
     pub fn accept(&self, within: Option<Duration>) -> std::io::Result<Stream> {
-        let mut next = self.next.lock().unwrap_or_else(PoisonError::into_inner);
+        // Held through the wait: the instance a client reaches next is one
+        // accept's at a time.
+        let mut next = self.next.locked();
         // bounded: by `within`, or as long as the maker waits; a stop wakes it
         instance::connected(&next.0, &next.1, within)?;
         let after = instance::instance(&self.wide, &self.descriptor, false, BUFFER)?;
         let (reached, event) = std::mem::replace(&mut *next, (after, Event::new()?));
+        drop(next);
         Ok(Stream::new(reached, event, true))
     }
 }
@@ -165,6 +181,16 @@ pub struct Stream {
     made: bool,
     /// What was read to learn who connected, and is read again first.
     read_ahead: Vec<u8>,
+}
+
+impl fmt::Debug for Stream {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Stream")
+            .field("made", &self.made)
+            .field("read_ahead", &self.read_ahead.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Stream {
@@ -194,18 +220,19 @@ impl Stream {
     /// client's end.
     pub fn caller(&mut self) -> Result<String, String> {
         let (sid, _) = self.lent()?;
-        let mut names = NAMES
-            .get_or_init(Mutex::default)
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(name) = names.get(&sid) {
-            return Ok(name.clone());
+        let known = NAMES.locked().get(&sid).cloned();
+        if let Some(name) = known {
+            return Ok(name);
         }
-        let name = account::account_name(&sid)?;
-        if names.len() >= KEPT_NAMES {
-            names.clear();
+        // Named with no lock held: Windows may ask the directory.
+        let name = account::account_name(&sid).map_err(|refused| refused.message)?;
+        {
+            let mut names = NAMES.locked();
+            if names.len() >= KEPT_NAMES {
+                names.clear();
+            }
+            names.insert(sid, name.clone());
         }
-        names.insert(sid, name.clone());
         Ok(name)
     }
 
@@ -229,7 +256,8 @@ impl Stream {
             if read == 0 {
                 return Err("the caller sent nothing".to_string());
             }
-            self.read_ahead.extend_from_slice(&first[..read]);
+            self.read_ahead
+                .extend_from_slice(first.get(..read).unwrap_or_default());
         }
         instance::impersonating(&self.pipe, account::impersonated)
             .map_err(|error| format!("the caller is not known: {error}"))?
@@ -256,7 +284,7 @@ impl Drop for Stream {
     fn drop(&mut self) {
         // Before the handle closes, so a cancel never reaches a handle
         // reused for something else.
-        *self.open.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        *self.open.locked() = None;
     }
 }
 
@@ -271,10 +299,10 @@ impl Read for Stream {
             if count == 0 {
                 return Ok(0);
             }
-            self.read_ahead.extend_from_slice(&read[..count]);
+            self.read_ahead
+                .extend_from_slice(read.get(..count).unwrap_or_default());
         }
-        let count = self.read_ahead.len().min(buffer.len());
-        buffer[..count].copy_from_slice(&self.read_ahead[..count]);
+        let count = self.read_ahead.as_slice().read(buffer)?;
         self.read_ahead.drain(..count);
         Ok(count)
     }
@@ -295,7 +323,7 @@ impl Write for Stream {
 }
 
 /// Ends a read waiting on a connection, while the connection lives.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Cancel(Arc<Mutex<Option<usize>>>);
 
 impl Cancel {
@@ -315,7 +343,7 @@ impl Cancel {
 /// No pipe there, or none free within `patience`.
 pub fn connect(path: &Path, patience: Option<Duration>) -> std::io::Result<Stream> {
     let wide = wide_path(path)?;
-    let until = patience.map(|patience| Instant::now() + patience);
+    let until = patience.and_then(|patience| Instant::now().checked_add(patience));
     loop {
         if let Some(opened) = client::open_identifying(&wide) {
             return Ok(Stream::new(opened?, Event::new()?, false));

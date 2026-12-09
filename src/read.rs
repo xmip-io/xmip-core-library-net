@@ -51,17 +51,22 @@ pub fn until(
             Err(failed) => return Err(NetError::from_io("reading off a connection", &failed)),
         };
         if available.is_empty() {
-            return Ok(into.len() - start);
+            return Ok(into.len().saturating_sub(start));
         }
-        let (take, found) = match available.iter().position(|byte| *byte == delimiter) {
-            Some(at) => (at + 1, true),
-            None => (available.len(), false),
+        let (piece, found) = match available.iter().position(|byte| *byte == delimiter) {
+            Some(at) => (available.get(..=at).unwrap_or(available), true),
+            None => (available, false),
         };
-        within(into.len() + take, ceiling, "Xmip reads to one delimiter")?;
-        into.extend_from_slice(&available[..take]);
-        reader.consume(take);
+        within(
+            into.len().saturating_add(piece.len()),
+            ceiling,
+            "Xmip reads to one delimiter",
+        )?;
+        into.extend_from_slice(piece);
+        let taken = piece.len();
+        reader.consume(taken);
         if found {
-            return Ok(into.len() - start);
+            return Ok(into.len().saturating_sub(start));
         }
     }
 }
@@ -93,9 +98,7 @@ pub fn line_within(reader: &mut impl BufRead, ceiling: usize) -> Result<Option<S
     }
     let length = trim_eol(&raw).len();
     raw.truncate(length);
-    String::from_utf8(raw)
-        .map(Some)
-        .map_err(|_| NetError::new("a line that is not UTF-8"))
+    text(raw).map(Some)
 }
 
 /// The next line ended at a CRLF and nowhere else, the CRLF taken off;
@@ -121,10 +124,20 @@ pub fn crlf_line(reader: &mut impl BufRead) -> Result<Option<String>, NetError> 
             "a line the connection ended before its CRLF"
         }));
     }
-    raw.truncate(raw.len() - 2);
-    String::from_utf8(raw)
-        .map(Some)
-        .map_err(|_| NetError::new("a line that is not UTF-8"))
+    raw.truncate(raw.len().saturating_sub(2));
+    text(raw).map(Some)
+}
+
+/// A line's bytes as the text they are; refused, never repaired, where they
+/// are not UTF-8.
+fn text(raw: Vec<u8>) -> Result<String, NetError> {
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "the refusal says what is wrong; the bytes the error holds are the peer's, and \
+                  are not repeated"
+    )]
+    let text = String::from_utf8(raw).map_err(|_| NetError::new("a line that is not UTF-8"))?;
+    Ok(text)
 }
 
 /// Everything up to the connection's end, which must come within
@@ -159,13 +172,14 @@ pub fn exact(reader: &mut impl Read, length: usize, what: &str) -> Result<Vec<u8
     let mut bytes = Vec::new();
     while bytes.len() < length {
         let filled = bytes.len();
-        bytes.resize(filled + (length - filled).min(CHUNK), 0);
-        match reader.read(&mut bytes[filled..]) {
+        let asked = length.saturating_sub(filled).min(CHUNK);
+        bytes.resize(filled.saturating_add(asked), 0);
+        match reader.read(bytes.get_mut(filled..).unwrap_or_default()) {
             Ok(0) => {
                 let ended = std::io::Error::from(ErrorKind::UnexpectedEof);
                 return Err(NetError::from_io(&format!("reading {what}"), &ended));
             }
-            Ok(read) => bytes.truncate(filled + read),
+            Ok(read) => bytes.truncate(filled.saturating_add(read)),
             Err(failed) if failed.kind() == ErrorKind::Interrupted => bytes.truncate(filled),
             Err(failed) => return Err(NetError::from_io(&format!("reading {what}"), &failed)),
         }
@@ -186,14 +200,14 @@ pub fn header<const N: usize>(
 ) -> Result<Option<[u8; N]>, NetError> {
     let mut bytes = [0u8; N];
     let mut filled = 0;
-    while filled < N {
-        match reader.read(&mut bytes[filled..]) {
+    while let Some(unread) = bytes.get_mut(filled..).filter(|unread| !unread.is_empty()) {
+        match reader.read(unread) {
             Ok(0) if filled == 0 => return Ok(None),
             Ok(0) => {
                 let ended = std::io::Error::from(ErrorKind::UnexpectedEof);
                 return Err(NetError::from_io(&format!("reading {what}"), &ended));
             }
-            Ok(read) => filled += read,
+            Ok(read) => filled = filled.saturating_add(read),
             Err(failed) if failed.kind() == ErrorKind::Interrupted => {}
             Err(failed) => return Err(NetError::from_io(&format!("reading {what}"), &failed)),
         }
@@ -203,22 +217,13 @@ pub fn header<const N: usize>(
 
 /// `raw` without exactly one trailing line ending, CRLF or LF.
 fn trim_eol(raw: &[u8]) -> &[u8] {
-    let mut end = raw.len();
-
-    if end > 0 && raw[end - 1] == b'\n' {
-        end -= 1;
-    }
-
-    if end > 0 && raw[end - 1] == b'\r' {
-        end -= 1;
-    }
-
-    &raw[..end]
+    raw.trim_suffix(b"\n").trim_suffix(b"\r")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn one_line_ending_comes_off_and_only_one() {
@@ -231,67 +236,102 @@ mod tests {
     #[test]
     fn lines_read_until_the_connection_ends() {
         let mut reader = &b"one\r\ntwo\nthree"[..];
-        assert_eq!(line(&mut reader).expect("one").as_deref(), Some("one"));
-        assert_eq!(line(&mut reader).expect("two").as_deref(), Some("two"));
-        assert_eq!(line(&mut reader).expect("three").as_deref(), Some("three"));
-        assert_eq!(line(&mut reader).expect("ended"), None);
+        assert_eq!(
+            line(&mut reader)
+                .expect("the first should be there")
+                .as_deref(),
+            Some("one")
+        );
+        assert_eq!(
+            line(&mut reader)
+                .expect("the second should be there")
+                .as_deref(),
+            Some("two")
+        );
+        assert_eq!(
+            line(&mut reader)
+                .expect("the third should be there")
+                .as_deref(),
+            Some("three")
+        );
+        assert_eq!(
+            line(&mut reader).expect("the end should read as nothing"),
+            None
+        );
     }
 
     #[test]
     fn a_line_that_never_ends_is_refused_at_the_ceiling() {
         let flood = vec![b'a'; MAX_LINE + 1];
-        let failure = line(&mut flood.as_slice()).expect_err("a peer misbehaving");
-        assert!(
-            failure.io.is_none(),
-            "the peer's failure, not the connection's"
-        );
+        let failure =
+            line(&mut flood.as_slice()).expect_err("a peer misbehaving should be refused");
+        assert_matches!(failure.io, None, "the peer's failure, not the connection's");
         let fits = [vec![b'a'; MAX_LINE - 1], b"\n".to_vec()].concat();
         assert_eq!(
-            line(&mut fits.as_slice()).expect("fits").map(|l| l.len()),
+            line(&mut fits.as_slice())
+                .expect("the value should fit")
+                .map(|l| l.len()),
             Some(MAX_LINE - 1)
         );
     }
 
     #[test]
     fn a_line_that_is_not_utf8_is_refused_not_repaired() {
-        assert!(line(&mut &b"caf\xe9\r\n"[..]).is_err());
-        assert!(crlf_line(&mut &b"caf\xe9\r\n"[..]).is_err());
+        assert_matches!(line(&mut &b"caf\xe9\r\n"[..]), Err(_));
+        assert_matches!(crlf_line(&mut &b"caf\xe9\r\n"[..]), Err(_));
     }
 
     #[test]
     fn a_crlf_line_ends_at_a_crlf_and_nowhere_else() {
         let mut reader = &b"5;a=b\r\nrest"[..];
-        let read = crlf_line(&mut reader).expect("read");
+        let read = crlf_line(&mut reader).expect("the read should succeed");
         assert_eq!(read.as_deref(), Some("5;a=b"));
         assert_eq!(reader, b"rest");
-        assert_eq!(crlf_line(&mut &b""[..]).expect("ended"), None);
+        assert_eq!(
+            crlf_line(&mut &b""[..]).expect("the end should read as nothing"),
+            None
+        );
         for refused in [&b"5\n"[..], b"5\n\r\n", b"5", b"5\r"] {
-            let failure = crlf_line(&mut &refused[..]).expect_err("no CRLF");
+            let failure =
+                crlf_line(&mut &refused[..]).expect_err("a line without CRLF should be refused");
             assert_eq!(failure.io, None, "{refused:?}");
         }
         let flood = vec![b'a'; MAX_LINE + 1];
-        assert!(crlf_line(&mut flood.as_slice()).is_err(), "bounded");
+        assert_matches!(crlf_line(&mut flood.as_slice()), Err(_), "bounded");
     }
 
     #[test]
     fn until_appends_up_to_its_delimiter_and_no_further() {
         let mut reader = &b"body\0next"[..];
         let mut into = b"so far ".to_vec();
-        assert_eq!(until(&mut reader, 0, 64, &mut into).expect("read"), 5);
+        assert_eq!(
+            until(&mut reader, 0, 64, &mut into).expect("the read should succeed"),
+            5
+        );
         assert_eq!(into, b"so far body\0");
         assert_eq!(reader, b"next");
         let mut small = Vec::new();
-        assert!(until(&mut &b"0123456789"[..], 0, 4, &mut small).is_err());
+        assert_matches!(until(&mut &b"0123456789"[..], 0, 4, &mut small), Err(_));
         assert!(small.is_empty(), "nothing past the ceiling was taken");
     }
 
     #[test]
     fn a_header_is_whole_or_nothing_at_a_clean_close_and_cut_short_is_refused() {
         let mut two = &b"abcd"[..];
-        assert_eq!(header::<2>(&mut two, "a").expect("first"), Some(*b"ab"));
-        assert_eq!(header::<2>(&mut two, "a").expect("second"), Some(*b"cd"));
-        assert_eq!(header::<2>(&mut two, "a").expect("closed"), None);
-        let failure = header::<4>(&mut &b"ab"[..], "a frame header").expect_err("cut");
+        assert_eq!(
+            header::<2>(&mut two, "a").expect("the first should be there"),
+            Some(*b"ab")
+        );
+        assert_eq!(
+            header::<2>(&mut two, "a").expect("the second should be there"),
+            Some(*b"cd")
+        );
+        assert_eq!(
+            header::<2>(&mut two, "a").expect("the end should read as nothing"),
+            None
+        );
+        let failure = header::<4>(&mut &b"ab"[..], "a frame header")
+            .expect_err("a header cut short should be refused");
         assert_eq!(failure.io, Some(ErrorKind::UnexpectedEof));
         assert!(
             failure.message.starts_with("reading a frame header"),
@@ -301,8 +341,12 @@ mod tests {
 
     #[test]
     fn to_end_reads_the_whole_connection_up_to_its_ceiling() {
-        assert_eq!(to_end(&mut &b"whole"[..], 5).expect("fits"), b"whole");
-        let failure = to_end(&mut &b"whole!"[..], 5).expect_err("one over");
-        assert!(failure.io.is_none());
+        assert_eq!(
+            to_end(&mut &b"whole"[..], 5).expect("the value should fit"),
+            b"whole"
+        );
+        let failure =
+            to_end(&mut &b"whole!"[..], 5).expect_err("one over the limit should be refused");
+        assert_matches!(failure.io, None);
     }
 }

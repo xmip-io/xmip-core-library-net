@@ -1,6 +1,9 @@
 //! The error codes of RFC 9113 section 7, which a `RST_STREAM` and a
 //! `GOAWAY` carry, and the violation that names one.
 
+use std::error::Error;
+use std::fmt;
+
 use crate::NetError;
 
 /// Why a stream or a connection ended (RFC 9113 section 7).
@@ -121,14 +124,24 @@ impl Violation {
     }
 }
 
+/// The code by name and number, and why.
+impl fmt::Display for Violation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "HTTP/2 {:?} ({:#x}): {}",
+            self.code,
+            self.code.code(),
+            self.message
+        )
+    }
+}
+
+impl Error for Violation {}
+
 impl From<Violation> for NetError {
     fn from(violation: Violation) -> Self {
-        Self::new(format!(
-            "HTTP/2 {:?} ({:#x}): {}",
-            violation.code,
-            violation.code.code(),
-            violation.message
-        ))
+        Self::new(violation.to_string())
     }
 }
 

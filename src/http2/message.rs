@@ -34,7 +34,7 @@ const CONNECTION_SPECIFIC: [&str; 6] = [
 /// # Errors
 ///
 /// A `PROTOCOL_ERROR` for the stream it arrived on.
-pub fn check(fields: &[(String, String)]) -> Result<(), Violation> {
+pub(super) fn check(fields: &[(String, String)]) -> Result<(), Violation> {
     let mut regular = false;
     for (name, value) in fields {
         if name.is_empty() || name.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -58,7 +58,7 @@ pub fn check(fields: &[(String, String)]) -> Result<(), Violation> {
 /// `request` as the fields of its head: `:method`, `:scheme`,
 /// `:authority` from its `Host`, `:path`, and its own headers.
 #[must_use]
-pub fn request_fields(scheme: &str, request: &Request) -> Vec<(String, String)> {
+pub(super) fn request_fields(scheme: &str, request: &Request) -> Vec<(String, String)> {
     let target = request.target();
     let mut fields = vec![
         (":method".to_string(), request.method.clone()),
@@ -84,7 +84,10 @@ pub fn request_fields(scheme: &str, request: &Request) -> Vec<(String, String)> 
 /// A `PROTOCOL_ERROR` where `:method`, `:scheme` or `:path` is missing, a
 /// pseudo-field is not a request's, or a `content-length` disagrees with
 /// the body.
-pub fn request_of(fields: Vec<(String, String)>, body: Vec<u8>) -> Result<Request, Violation> {
+pub(super) fn request_of(
+    fields: Vec<(String, String)>,
+    body: Vec<u8>,
+) -> Result<Request, Violation> {
     let (mut method, mut scheme, mut path) = (None, None, None);
     let mut headers = Vec::new();
     for (name, value) in fields {
@@ -124,7 +127,7 @@ pub fn request_of(fields: Vec<(String, String)>, body: Vec<u8>) -> Result<Reques
 
 /// `response` as the fields of its head: `:status` and its own headers.
 #[must_use]
-pub fn response_fields(response: &Response) -> Vec<(String, String)> {
+pub(super) fn response_fields(response: &Response) -> Vec<(String, String)> {
     let mut fields = vec![(":status".to_string(), response.status.to_string())];
     fields.extend(carried(&response.headers));
     fields
@@ -135,7 +138,7 @@ pub fn response_fields(response: &Response) -> Vec<(String, String)> {
 /// # Errors
 ///
 /// A `PROTOCOL_ERROR` where `:status` is missing or not three digits.
-pub fn response_of(
+pub(super) fn response_of(
     fields: Vec<(String, String)>,
     body: Vec<u8>,
     trailers: Vec<(String, String)>,
@@ -164,7 +167,7 @@ pub fn response_of(
 /// `headers` as HTTP/2 carries them: lowercase, without the fields of an
 /// HTTP/1.1 connection.
 #[must_use]
-pub fn carried(headers: &[(String, String)]) -> Vec<(String, String)> {
+pub(super) fn carried(headers: &[(String, String)]) -> Vec<(String, String)> {
     headers
         .iter()
         .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
@@ -178,6 +181,7 @@ pub fn carried(headers: &[(String, String)]) -> Vec<(String, String)> {
 mod tests {
     use super::*;
     use crate::http2::error::ErrorCode;
+    use std::assert_matches;
 
     fn fields(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs
@@ -206,8 +210,8 @@ mod tests {
                 ("te", "trailers"),
             ])
         );
-        check(&head).expect("well formed");
-        let back = request_of(head, Vec::new()).expect("read");
+        check(&head).expect("the head should be well formed");
+        let back = request_of(head, Vec::new()).expect("the read should succeed");
         assert_eq!(back.path, "/orders.OrderService/Get");
         assert_eq!(back.query_value("a"), Some("b c"));
         assert_eq!(back.header_value("host"), Some("example:50051"));
@@ -215,26 +219,32 @@ mod tests {
 
     #[test]
     fn a_malformed_head_is_refused() {
-        assert!(check(&fields(&[("Upper", "x")])).is_err());
-        assert!(check(&fields(&[("a", "1"), (":path", "/")])).is_err());
-        assert!(request_of(fields(&[(":method", "GET")]), Vec::new()).is_err());
+        assert_matches!(check(&fields(&[("Upper", "x")])), Err(_));
+        assert_matches!(check(&fields(&[("a", "1"), (":path", "/")])), Err(_));
+        assert_matches!(
+            request_of(fields(&[(":method", "GET")]), Vec::new()),
+            Err(_)
+        );
         let head = fields(&[
             (":method", "GET"),
             (":scheme", "http"),
             (":path", "/"),
             (":status", "200"),
         ]);
-        assert!(request_of(head, Vec::new()).is_err());
+        assert_matches!(request_of(head, Vec::new()), Err(_));
         let lying = fields(&[
             (":method", "PUT"),
             (":scheme", "http"),
             (":path", "/"),
             ("content-length", "3"),
         ]);
-        assert!(request_of(lying, b"ab".to_vec()).is_err());
-        assert!(response_of(fields(&[(":status", "2000")]), Vec::new(), Vec::new()).is_err());
+        assert_matches!(request_of(lying, b"ab".to_vec()), Err(_));
+        assert_matches!(
+            response_of(fields(&[(":status", "2000")]), Vec::new(), Vec::new()),
+            Err(_)
+        );
         let answer = response_of(fields(&[(":status", "404")]), Vec::new(), Vec::new());
-        assert_eq!(answer.expect("read").reason, "Not Found");
+        assert_eq!(answer.expect("the read should succeed").reason, "Not Found");
     }
 
     /// Open problem 295, 2026-12-05: a value holding a CR, an LF or a NUL
@@ -243,15 +253,18 @@ mod tests {
     #[test]
     fn a_field_that_would_end_its_line_is_malformed() {
         for value in ["a\r\nhost: b", "a\nb", "a\rb", "a\0b"] {
-            let regular = check(&fields(&[(":method", "GET"), ("x-said", value)]));
-            let refused = regular.expect_err(value);
+            let Err(refused) = check(&fields(&[(":method", "GET"), ("x-said", value)])) else {
+                panic!("{value:?} should be malformed in a field");
+            };
             assert_eq!(refused.code, ErrorCode::Protocol);
             assert!(refused.message.contains("x-said"), "{}", refused.message);
-            let pseudo = check(&fields(&[(":path", value)])).expect_err(value);
+            let Err(pseudo) = check(&fields(&[(":path", value)])) else {
+                panic!("{value:?} should be malformed in a path");
+            };
             assert!(pseudo.message.contains(":path"), "{}", pseudo.message);
         }
-        assert!(check(&fields(&[("x said", "a")])).is_err(), "not a token");
+        assert_matches!(check(&fields(&[("x said", "a")])), Err(_), "not a token");
         let held = fields(&[(":path", "/"), ("x-said", "a \tb\u{e9}")]);
-        assert!(check(&held).is_ok(), "space, tab, obs-text");
+        assert_matches!(check(&held), Ok(()), "space, tab, obs-text");
     }
 }

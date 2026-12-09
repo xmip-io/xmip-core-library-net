@@ -4,6 +4,7 @@
 use codec::percent::encode_pairs;
 
 use super::find;
+use crate::NetError;
 
 /// One request, as the asking side builds it and the answering side reads
 /// it. `Host` is one of its headers, written as it is given: a signature
@@ -64,6 +65,24 @@ impl Request {
             .iter()
             .find(|(candidate, _)| candidate == name)
             .map(|(_, value)| value.as_str())
+    }
+
+    /// The body's length as a `Content-Length` and a signature state it.
+    /// Written here once: until 2026-12-09 the aws and http transports each
+    /// took it through `try_from(..).unwrap_or(u64::MAX)`.
+    ///
+    /// # Errors
+    ///
+    /// Where the length does not fit a `u64`, which no target Xmip builds
+    /// for reaches.
+    pub fn length(&self) -> Result<u64, NetError> {
+        let Ok(length) = u64::try_from(self.body.len()) else {
+            return Err(NetError::new(format!(
+                "a body of {} bytes is over what a Content-Length states",
+                self.body.len()
+            )));
+        };
+        Ok(length)
     }
 
     /// The request target as the request line carries it: the path, and the

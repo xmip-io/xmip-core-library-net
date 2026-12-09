@@ -95,12 +95,13 @@ pub fn woken<T>(
 ) -> thread::Result<T> {
     while !accepting.is_finished() {
         let heard = if knock() { patience } else { Duration::ZERO };
-        let until = Instant::now() + heard;
+        // A patience past what the clock counts to waits for the end.
+        let until = Instant::now().checked_add(heard);
         // A connected knock ends the accept at once; one lost is asked
         // again after a moment, never in a loop that holds a processor.
         loop {
             thread::sleep(Duration::from_micros(200));
-            if accepting.is_finished() || Instant::now() >= until {
+            if accepting.is_finished() || until.is_some_and(|until| Instant::now() >= until) {
                 break;
             }
         }
@@ -138,8 +139,8 @@ mod tests {
 
     #[test]
     fn a_wake_lost_is_asked_again_until_the_accept_has_heard() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bound");
-        let address = listener.local_addr().expect("an address");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("it should bind");
+        let address = listener.local_addr().expect("the address should be known");
         let stopping = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stopping);
         let accepting = thread::spawn(move || {
@@ -157,18 +158,28 @@ mod tests {
         let woke = woken(accepting, Duration::from_secs(1), || {
             knocks.fetch_add(1, Ordering::SeqCst) >= 2 && knock(address, Duration::from_secs(1))
         })
-        .expect("joined");
+        .expect("the thread should join");
         assert!(woke, "woken by a connection");
         assert!(knocks.load(Ordering::SeqCst) >= 3, "asked again");
     }
 
     #[test]
     fn every_address_is_reached_at_loopback() {
-        let any: SocketAddr = "0.0.0.0:7".parse().expect("an address");
-        assert_eq!(wakeable(any), "127.0.0.1:7".parse().expect("loopback"));
-        let any: SocketAddr = "[::]:7".parse().expect("an address");
-        assert_eq!(wakeable(any), "[::1]:7".parse().expect("loopback"));
-        let one: SocketAddr = "10.0.0.1:7".parse().expect("an address");
+        let any: SocketAddr = "0.0.0.0:7".parse().expect("the address should be known");
+        assert_eq!(
+            wakeable(any),
+            "127.0.0.1:7"
+                .parse()
+                .expect("the loopback address should parse")
+        );
+        let any: SocketAddr = "[::]:7".parse().expect("the address should be known");
+        assert_eq!(
+            wakeable(any),
+            "[::1]:7"
+                .parse()
+                .expect("the loopback address should parse")
+        );
+        let one: SocketAddr = "10.0.0.1:7".parse().expect("the address should be known");
         assert_eq!(wakeable(one), one);
     }
 }

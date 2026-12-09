@@ -24,7 +24,7 @@ const CARRIER: &str = "Xmip carries in one frame";
 ///
 /// Where `bytes` are over [`MAX_BODY`], or the connection fails.
 pub fn write(connection: &mut impl Write, bytes: &[u8]) -> Result<(), NetError> {
-    let mut frame = Vec::with_capacity(4 + bytes.len());
+    let mut frame = Vec::with_capacity(bytes.len().saturating_add(4));
     append(&mut frame, bytes)?;
     connection
         .write_all(&frame)
@@ -40,7 +40,14 @@ pub fn write(connection: &mut impl Write, bytes: &[u8]) -> Result<(), NetError> 
 /// Where `bytes` are over [`MAX_BODY`].
 pub fn append(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), NetError> {
     within(bytes.len(), MAX_BODY, CARRIER)?;
-    let length = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    // Under the ceiling, the length fits the four bytes that write it; a
+    // length that does not is refused, never written as another.
+    let Ok(length) = u32::try_from(bytes.len()) else {
+        return Err(NetError::new(format!(
+            "{} bytes is over the four bytes a frame's length is written in",
+            bytes.len()
+        )));
+    };
     out.extend_from_slice(&length.to_be_bytes());
     out.extend_from_slice(bytes);
     Ok(())
@@ -73,27 +80,39 @@ mod tests {
     #[test]
     fn a_frame_crosses_as_it_was_and_a_close_between_frames_is_none() {
         let mut wire = Vec::new();
-        write(&mut wire, b"one").expect("written");
-        write(&mut wire, b"").expect("an empty frame");
+        write(&mut wire, b"one").expect("the write should succeed");
+        write(&mut wire, b"").expect("an empty frame should be written");
         let mut reading = wire.as_slice();
 
-        assert_eq!(read(&mut reading).expect("read"), Some(b"one".to_vec()));
-        assert_eq!(read(&mut reading).expect("read"), Some(Vec::new()));
-        assert_eq!(read(&mut reading).expect("a clean close"), None);
+        assert_eq!(
+            read(&mut reading).expect("the read should succeed"),
+            Some(b"one".to_vec())
+        );
+        assert_eq!(
+            read(&mut reading).expect("the read should succeed"),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            read(&mut reading).expect("a clean close should read as nothing"),
+            None
+        );
     }
 
     #[test]
     fn a_frame_cut_short_or_claiming_too_much_is_refused() {
         let mut wire = Vec::new();
-        write(&mut wire, b"whole").expect("written");
+        write(&mut wire, b"whole").expect("the write should succeed");
         let cut = &wire[..wire.len() - 1];
         assert_eq!(
-            read(&mut &cut[..]).expect_err("cut short").io,
+            read(&mut &cut[..])
+                .expect_err("a frame cut short should be refused")
+                .io,
             Some(ErrorKind::UnexpectedEof)
         );
 
         let claims = u32::MAX.to_be_bytes();
-        let refused = read(&mut &claims[..]).expect_err("over the ceiling");
+        let refused =
+            read(&mut &claims[..]).expect_err("what is over the ceiling should be refused");
         assert!(
             refused.message.contains("Xmip carries in one frame"),
             "{refused:?}"
@@ -108,7 +127,7 @@ mod tests {
         largest: usize,
     }
 
-    impl std::io::Read for Claiming {
+    impl Read for Claiming {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
             self.largest = self.largest.max(buf.len());
             let piece = (self.wire.len() - self.at).min(buf.len());
@@ -120,7 +139,7 @@ mod tests {
 
     #[test]
     fn a_length_claimed_ahead_of_its_bytes_is_never_held_before_they_arrive() {
-        let claimed = u32::try_from(MAX_BODY).expect("64 MiB");
+        let claimed = u32::try_from(MAX_BODY).expect("64 MiB should fit a u32");
         let mut wire = claimed.to_be_bytes().to_vec();
         wire.extend_from_slice(&[7; 10]);
         let mut peer = Claiming {
@@ -128,7 +147,8 @@ mod tests {
             at: 0,
             largest: 0,
         };
-        let failure = read(&mut peer).expect_err("ended inside the frame");
+        let failure =
+            read(&mut peer).expect_err("a stream ended inside the frame should be refused");
         assert_eq!(failure.io, Some(ErrorKind::UnexpectedEof));
         assert!(
             peer.largest <= crate::read::CHUNK,

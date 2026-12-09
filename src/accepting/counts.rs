@@ -8,13 +8,10 @@
 //! its own: the operate plane's, Xmip Storage's and the sync plane's.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// `mutex` held, whatever a thread that panicked holding it left.
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
+use crate::Locked;
 
 /// What bounds one listener.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,7 +33,7 @@ impl Counted {
     fn begun(counted: &Arc<AtomicUsize>, most: usize) -> Option<Self> {
         counted
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |now| {
-                (now < most).then_some(now + 1)
+                now.checked_add(1).filter(|_| now < most)
             })
             .ok()
             .map(|_| Self(Arc::clone(counted)))
@@ -93,13 +90,13 @@ impl Counts {
 
     /// Bound it by `limits` from the next connection on.
     pub fn limit(&self, limits: Limits) {
-        *locked(&self.limits) = limits;
+        *self.limits.locked() = limits;
     }
 
     /// What bounds it now.
     #[must_use]
     pub fn limits(&self) -> Limits {
-        *locked(&self.limits)
+        *self.limits.locked()
     }
 
     /// A connection just accepted, with its handshake, taken within the
@@ -113,7 +110,7 @@ impl Counts {
         let connection = self.connection(limits.connections)?;
         let handshake = Counted::begun(&self.handshakes, limits.handshakes)
             .ok_or_else(|| self.refused("handshakes", limits.handshakes))?;
-        *locked(&self.refusing) = None;
+        *self.refusing.locked() = None;
         Ok(Taken {
             connection,
             handshake,
@@ -129,7 +126,7 @@ impl Counts {
     /// The connections it would go past.
     pub fn take_connection(&self) -> Result<Counted, Refused> {
         let connection = self.connection(self.limits().connections)?;
-        *locked(&self.refusing) = None;
+        *self.refusing.locked() = None;
         Ok(connection)
     }
 
@@ -137,7 +134,7 @@ impl Counts {
     /// once a connection has been taken since.
     #[must_use]
     pub fn refusing(&self) -> Option<Refused> {
-        locked(&self.refusing).map(|(bound, most)| Refused {
+        self.refusing.locked().map(|(bound, most)| Refused {
             bound,
             most,
             first: false,
@@ -149,7 +146,7 @@ impl Counts {
     }
 
     fn refused(&self, bound: &'static str, most: usize) -> Refused {
-        let before = locked(&self.refusing).replace((bound, most));
+        let before = self.refusing.locked().replace((bound, most));
         Refused {
             bound,
             most,
@@ -161,6 +158,7 @@ impl Counts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     fn limits(connections: usize, handshakes: usize) -> Limits {
         Limits {
@@ -173,11 +171,11 @@ mod tests {
     #[test]
     fn a_count_admits_up_to_its_most_and_frees_a_place_as_one_ends() {
         let counted = Arc::new(AtomicUsize::new(0));
-        let first = Counted::begun(&counted, 2).expect("one");
-        let second = Counted::begun(&counted, 2).expect("two");
-        assert!(Counted::begun(&counted, 2).is_none(), "the third refused");
+        let first = Counted::begun(&counted, 2).expect("the first should be there");
+        let second = Counted::begun(&counted, 2).expect("the second should be there");
+        assert_matches!(Counted::begun(&counted, 2), None, "the third refused");
         drop(first);
-        let third = Counted::begun(&counted, 2).expect("a place freed");
+        let third = Counted::begun(&counted, 2).expect("a place should be freed");
         drop((second, third));
         assert_eq!(counted.load(Ordering::SeqCst), 0);
     }
@@ -185,13 +183,17 @@ mod tests {
     #[test]
     fn a_connection_past_either_bound_is_refused_and_the_first_of_a_run_is_said_so() {
         let counts = Counts::new(limits(2, 1));
-        let first = counts.take().expect("taken");
-        let refused = counts.take().expect_err("past the handshakes");
+        let first = counts.take().expect("it should be taken");
+        let refused = counts
+            .take()
+            .expect_err("a handshake past the limit should be refused");
         assert_eq!(
             (refused.bound, refused.most, refused.first),
             ("handshakes", 1, true)
         );
-        let again = counts.take().expect_err("still past them");
+        let again = counts
+            .take()
+            .expect_err("a connection still past the limit should be refused");
         assert!(!again.first, "a run is told once");
         assert_eq!(counts.refusing().map(|run| run.bound), Some("handshakes"));
         // The handshake finished: its place is free, the connection's held.
@@ -201,22 +203,26 @@ mod tests {
             ..
         } = first;
         drop(handshake);
-        let second = counts.take().expect("a handshake's place freed");
+        let second = counts.take().expect("a handshake's place should be freed");
         assert_eq!(counts.refusing(), None, "a connection taken ends the run");
-        let refused = counts.take().expect_err("past the connections");
+        let refused = counts
+            .take()
+            .expect_err("a connection past the limit should be refused");
         assert_eq!((refused.bound, refused.first), ("connections", true));
-        assert!(counts.take_connection().is_err(), "a local one counts too");
+        assert_matches!(counts.take_connection(), Err(_), "a local one counts too");
         drop((connection, second));
-        assert!(counts.take_connection().is_ok());
+        assert_matches!(counts.take_connection(), Ok(_));
     }
 
     #[test]
     fn a_limit_set_bounds_the_next_connection() {
         let counts = Counts::new(limits(1, 1));
-        let held = counts.take().expect("taken");
+        let held = counts.take().expect("it should be taken");
         counts.limit(limits(2, 2));
         assert_eq!(counts.limits(), limits(2, 2));
-        let more = counts.take().expect("the bound raised");
+        let more = counts
+            .take()
+            .expect("the raised bound should admit one more");
         drop((held, more));
     }
 }

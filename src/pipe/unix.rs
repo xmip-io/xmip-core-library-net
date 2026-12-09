@@ -17,12 +17,14 @@
 use std::fs::{File, OpenOptions};
 use std::path::Path;
 use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::socket_file::{Claim, Kind, at, claimed};
 
 /// The made end, a FIFO waiting for a writer; its FIFO, its own and
 /// nothing that took its place, goes with it.
+#[derive(Debug)]
 pub struct Listener {
     claim: Claim,
 }
@@ -72,12 +74,17 @@ impl Listener {
 }
 
 /// One connection, either end: the FIFO opened for reading or writing.
+#[derive(Debug)]
 pub struct Stream(File);
 
 impl Stream {
     /// A FIFO has no peer the kernel names.
     #[must_use]
-    #[allow(clippy::unused_self)]
+    #[expect(
+        clippy::unused_self,
+        reason = "the call a Windows pipe answers with its client's process, so a caller names \
+                  no system"
+    )]
     pub const fn peer_process(&self) -> Option<u32> {
         None
     }
@@ -119,18 +126,25 @@ fn opened(path: &Path, write: bool, within: Option<Duration>) -> std::io::Result
     let (handing, arrival) = channel();
     let opener = std::thread::spawn({
         let path = path.to_path_buf();
-        move || drop(handing.send(open(&path)))
+        move || {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "no one waits past the deadline, and the file handed to no one closes"
+            )]
+            let _ = handing.send(open(&path));
+        }
     });
     match arrival.recv_timeout(within) {
         Ok(file) => {
-            drop(opener.join());
+            joined(opener)?;
             file
         }
         Err(RecvTimeoutError::Timeout) => {
             // Blocks only until the opener's own open meets it, which it
-            // does whether that open has begun yet or not.
+            // does whether that open has begun yet or not; the other end
+            // is closed at once.
             drop(OpenOptions::new().read(write).write(!write).open(path));
-            drop(opener.join());
+            joined(opener)?;
             let peer = if write { "reader" } else { "writer" };
             Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
@@ -138,8 +152,20 @@ fn opened(path: &Path, write: bool, within: Option<Duration>) -> std::io::Result
             ))
         }
         Err(RecvTimeoutError::Disconnected) => {
-            drop(opener.join());
+            joined(opener)?;
             Err(std::io::Error::other("the pipe's opener stopped"))
         }
     }
+}
+
+/// The thread that opened the FIFO, ended: a panic in it is the open's
+/// failure, not lost. Until 2026-12-09 its join was dropped.
+#[expect(
+    clippy::map_err_ignore,
+    reason = "a panic's payload is no text to repeat; the failure says the opener panicked"
+)]
+fn joined(opener: JoinHandle<()>) -> std::io::Result<()> {
+    opener
+        .join()
+        .map_err(|_| std::io::Error::other("the pipe's opener panicked"))
 }

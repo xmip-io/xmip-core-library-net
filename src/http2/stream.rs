@@ -9,7 +9,7 @@ use super::window::Window;
 /// and the reserved states belong to server push, which this side
 /// disables.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum State {
+pub(super) enum State {
     Open,
     /// This side has sent `END_STREAM`.
     HalfClosedLocal,
@@ -21,7 +21,7 @@ pub enum State {
 impl State {
     /// After this side sends `END_STREAM`.
     #[must_use]
-    pub const fn ended_locally(self) -> Self {
+    pub(super) const fn ended_locally(self) -> Self {
         match self {
             Self::Open => Self::HalfClosedLocal,
             Self::HalfClosedRemote | Self::HalfClosedLocal | Self::Closed => Self::Closed,
@@ -30,7 +30,7 @@ impl State {
 
     /// After the peer sends `END_STREAM`.
     #[must_use]
-    pub const fn ended_remotely(self) -> Self {
+    pub(super) const fn ended_remotely(self) -> Self {
         match self {
             Self::Open => Self::HalfClosedRemote,
             Self::HalfClosedLocal | Self::HalfClosedRemote | Self::Closed => Self::Closed,
@@ -39,13 +39,13 @@ impl State {
 
     /// Whether the peer may still send on it.
     #[must_use]
-    pub const fn receiving(self) -> bool {
+    pub(super) const fn receiving(self) -> bool {
         matches!(self, Self::Open | Self::HalfClosedLocal)
     }
 
     /// Whether this side may still send on it.
     #[must_use]
-    pub const fn sending(self) -> bool {
+    pub(super) const fn sending(self) -> bool {
         matches!(self, Self::Open | Self::HalfClosedRemote)
     }
 }
@@ -53,25 +53,25 @@ impl State {
 /// One stream: where it stands, what each side may still send on it, and
 /// what arrived.
 #[derive(Clone, Debug)]
-pub struct Stream {
-    pub state: State,
+pub(super) struct Stream {
+    pub(super) state: State,
     /// What this side may still send.
-    pub send: Window,
+    pub(super) send: Window,
     /// What the peer may still send.
-    pub receive: Window,
+    pub(super) receive: Window,
     /// The head, once its block is whole: the fields, pseudo-fields first.
-    pub head: Option<Vec<(String, String)>>,
-    pub body: Vec<u8>,
-    pub trailers: Vec<(String, String)>,
+    pub(super) head: Option<Vec<(String, String)>>,
+    pub(super) body: Vec<u8>,
+    pub(super) trailers: Vec<(String, String)>,
     /// Why it was ended with `RST_STREAM`, by either side, or passed over
     /// by the peer's `GOAWAY`.
-    pub reset: Option<ErrorCode>,
+    pub(super) reset: Option<ErrorCode>,
 }
 
 impl Stream {
     /// A stream opened with these windows.
     #[must_use]
-    pub fn new(send: u32, receive: u32) -> Self {
+    pub(super) fn new(send: u32, receive: u32) -> Self {
         Self {
             state: State::Open,
             send: Window::new(send),
@@ -90,7 +90,11 @@ impl Stream {
     ///
     /// A `PROTOCOL_ERROR` for trailers that do not end the stream, or a
     /// block on a stream the peer has ended (a `STREAM_CLOSED`).
-    pub fn headers(&mut self, fields: Vec<(String, String)>, end: bool) -> Result<(), Violation> {
+    pub(super) fn headers(
+        &mut self,
+        fields: Vec<(String, String)>,
+        end: bool,
+    ) -> Result<(), Violation> {
         if !self.state.receiving() {
             return Err(Violation::new(
                 ErrorCode::StreamClosed,
@@ -119,7 +123,7 @@ impl Stream {
 
     /// Whether the peer has finished sending: ended, or reset.
     #[must_use]
-    pub const fn finished(&self) -> bool {
+    pub(super) const fn finished(&self) -> bool {
         self.reset.is_some() || !self.state.receiving()
     }
 }
@@ -127,6 +131,7 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     fn fields(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs
@@ -153,19 +158,27 @@ mod tests {
         let mut stream = Stream::new(10, 10);
         stream
             .headers(fields(&[(":status", "100")]), false)
-            .expect("1xx");
-        assert!(stream.head.is_none());
+            .expect("the informational head should be accepted");
+        assert_matches!(stream.head, None);
         stream
             .headers(fields(&[(":status", "200")]), false)
-            .expect("head");
+            .expect("the head should be accepted");
         let middle = stream.headers(fields(&[("x", "1")]), false);
-        assert_eq!(middle.expect_err("unended").code, ErrorCode::Protocol);
+        assert_eq!(
+            middle
+                .expect_err("an unended stream should be refused")
+                .code,
+            ErrorCode::Protocol
+        );
         stream
             .headers(fields(&[("grpc-status", "0")]), true)
-            .expect("trailers");
+            .expect("the trailers should be accepted");
         assert_eq!(stream.trailers, fields(&[("grpc-status", "0")]));
         assert!(stream.finished());
         let late = stream.headers(fields(&[("x", "1")]), true);
-        assert_eq!(late.expect_err("closed").code, ErrorCode::StreamClosed);
+        assert_eq!(
+            late.expect_err("a closed stream should be refused").code,
+            ErrorCode::StreamClosed
+        );
     }
 }

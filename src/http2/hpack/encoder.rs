@@ -80,12 +80,16 @@ mod tests {
         let mut encoder = Encoder::new(4096, false);
         let mut decoder = Decoder::new(4096);
         let first = encoder.encode([("x-a", "1")]);
-        decoder.decode(&first, usize::MAX).expect("first");
+        decoder
+            .decode(&first, usize::MAX)
+            .expect("the first should be there");
         encoder.resize(0);
         let second = encoder.encode([("x-a", "1")]);
         assert_eq!(second[0], 0x20);
         assert_eq!(
-            decoder.decode(&second, usize::MAX).expect("second"),
+            decoder
+                .decode(&second, usize::MAX)
+                .expect("the second should be there"),
             Decoded::Fields(vec![("x-a".into(), "1".into())])
         );
         assert_eq!(decoder.table().size(), 0);

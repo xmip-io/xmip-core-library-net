@@ -94,8 +94,10 @@ impl<'a> Target<'a> {
             return Self::under(schemes, text);
         }
         let bare = Self::bare(text);
-        (bare.authority().contains(':') && text[bare.root().len()..].starts_with('/'))
-            .then_some(bare)
+        let slash_after = text
+            .get(bare.root().len()..)
+            .is_some_and(|after| after.starts_with('/'));
+        (bare.authority().contains(':') && slash_after).then_some(bare)
     }
 
     /// Read `text` as a relative reference (RFC 3986 section 4.2): a path
@@ -104,8 +106,10 @@ impl<'a> Target<'a> {
     /// with.
     #[must_use]
     pub fn relative(text: &'a str) -> Self {
-        let path = text.split(['?', '#']).next().unwrap_or_default();
-        let after = &text[path.len()..];
+        let (path, after) = text
+            .find(['?', '#'])
+            .and_then(|at| text.split_at_checked(at))
+            .unwrap_or((text, ""));
         Self {
             rest: text,
             root: "",
@@ -125,7 +129,14 @@ impl<'a> Target<'a> {
             Some((user, authority)) => (Some(user), authority),
             None => (None, written),
         };
-        let root = &text[..text.len() - rest.len() + written.len()];
+        // `rest` ends `text`, and `written` opens `rest`: the root is the
+        // text up to the end of `written`.
+        let root = text
+            .len()
+            .checked_sub(rest.len())
+            .and_then(|start| start.checked_add(written.len()))
+            .and_then(|end| text.get(..end))
+            .unwrap_or_default();
         Self {
             text,
             scheme,
@@ -245,10 +256,10 @@ impl<'a> Target<'a> {
     /// endpoint an OPC UA target names its node under.
     #[must_use]
     pub fn absolute(&self) -> &'a str {
-        match self.fragment {
-            Some(fragment) => &self.text[..self.text.len() - fragment.len() - 1],
-            None => self.text,
-        }
+        self.fragment
+            .and_then(|fragment| self.text.strip_suffix(fragment))
+            .and_then(|kept| kept.strip_suffix('#'))
+            .unwrap_or(self.text)
     }
 
     /// Everything after `scheme://`, whole: the authority and the path
@@ -272,9 +283,10 @@ fn is_scheme(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     fn read(text: &str) -> Target<'_> {
-        Target::parse(text).expect("a target")
+        Target::parse(text).expect("the target should parse")
     }
 
     #[test]
@@ -283,9 +295,17 @@ mod tests {
 
         assert_eq!(target.scheme(), "opc.tcp");
         assert_eq!(target.authority(), "plant:4840");
-        assert_eq!(target.host_and_port().expect("host"), ("plant", Some(4840)));
+        assert_eq!(
+            target
+                .host_and_port()
+                .expect("the target should name a host"),
+            ("plant", Some(4840))
+        );
         assert_eq!(target.path(), "line/a");
-        assert_eq!(target.segments().expect("segments"), ["line", "a"]);
+        assert_eq!(
+            target.segments().expect("the segments should read"),
+            ["line", "a"]
+        );
         assert_eq!(target.query_value("x").as_deref(), Some("1"));
         assert_eq!(target.fragment(), Some("ns=2;s=Orders"));
         assert_eq!(target.absolute(), "opc.tcp://plant:4840/line/a?x=1");
@@ -299,7 +319,12 @@ mod tests {
 
         assert_eq!(target.authority(), "plc:102");
         assert_eq!(target.path(), "");
-        assert_eq!(target.segments().expect("none"), [] as [&str; 0]);
+        assert_eq!(
+            target
+                .segments()
+                .expect("the empty case should be accepted"),
+            [] as [&str; 0]
+        );
         assert_eq!(target.query_value("dst-tsap").as_deref(), Some("0102"));
         assert_eq!(target.query_value("absent"), None);
     }
@@ -323,13 +348,22 @@ mod tests {
         let target = read("amqp://[::1]:5672/exchange/key");
 
         assert_eq!(target.authority(), "[::1]:5672");
-        assert_eq!(target.host_and_port().expect("host"), ("::1", Some(5672)));
         assert_eq!(
-            read("coap://[fe80::1]/x").host_and_port().expect("host").0,
+            target
+                .host_and_port()
+                .expect("the target should name a host"),
+            ("::1", Some(5672))
+        );
+        assert_eq!(
+            read("coap://[fe80::1]/x")
+                .host_and_port()
+                .expect("the target should name a host")
+                .0,
             "fe80::1"
         );
-        assert!(
-            read("amqp://[::1:5672/x").host_and_port().is_err(),
+        assert_matches!(
+            read("amqp://[::1:5672/x").host_and_port(),
+            Err(_),
             "unclosed"
         );
     }
@@ -353,19 +387,21 @@ mod tests {
     #[test]
     fn an_empty_segment_is_refused() {
         for text in ["sql://h/db//c", "sql://h/t/", "sql://h//t"] {
-            let refused = read(text).segments().expect_err(text);
+            let Err(refused) = read(text).segments() else {
+                panic!("{text} should be refused");
+            };
             assert!(refused.message.contains("empty path segment"), "{text}");
         }
     }
 
     #[test]
     fn a_scheme_is_matched_in_any_case_and_what_has_none_is_refused() {
-        assert!(Target::under(&["mqtt"], "MQTT://h/a").is_some());
-        assert!(Target::under(&["as2", "as2s"], "as2s://h/a").is_some());
-        assert!(Target::under(&["mqtt"], "nats://h/a").is_none());
-        assert!(Target::under(&["mqtt"], "a/b").is_none());
+        assert_matches!(Target::under(&["mqtt"], "MQTT://h/a"), Some(_));
+        assert_matches!(Target::under(&["as2", "as2s"], "as2s://h/a"), Some(_));
+        assert_matches!(Target::under(&["mqtt"], "nats://h/a"), None);
+        assert_matches!(Target::under(&["mqtt"], "a/b"), None);
         for text in ["a/b", "://h", "1x://h", "a b://h", "host:1883/a"] {
-            assert!(Target::parse(text).is_err(), "{text}");
+            assert_matches!(Target::parse(text), Err(_), "{text}");
         }
     }
 
@@ -383,13 +419,20 @@ mod tests {
         let named = |text| Target::naming_server(&["mq", "ibm-mq"], text);
 
         assert_eq!(
-            named("mq://h:1414/QM1/Q").expect("scheme").authority(),
+            named("mq://h:1414/QM1/Q")
+                .expect("the scheme should parse")
+                .authority(),
             "h:1414"
         );
-        assert_eq!(named("h:1414/QM1/Q").expect("peer").path(), "QM1/Q");
-        assert!(named("QM1/Q").is_none(), "a path alone");
-        assert!(named("h:1414").is_none(), "no slash after the port");
-        assert!(named("other://h:1/Q").is_none(), "another scheme");
+        assert_eq!(
+            named("h:1414/QM1/Q")
+                .expect("the peer should be known")
+                .path(),
+            "QM1/Q"
+        );
+        assert_matches!(named("QM1/Q"), None, "a path alone");
+        assert_matches!(named("h:1414"), None, "no slash after the port");
+        assert_matches!(named("other://h:1/Q"), None, "another scheme");
     }
 
     #[test]
@@ -397,9 +440,12 @@ mod tests {
         let target = Target::relative("orders/payload?x=1");
 
         assert_eq!((target.authority(), target.root()), ("", ""));
-        assert_eq!(target.segments().expect("segments"), ["orders", "payload"]);
+        assert_eq!(
+            target.segments().expect("the segments should read"),
+            ["orders", "payload"]
+        );
         assert_eq!(target.query_value("x").as_deref(), Some("1"));
-        assert!(Target::relative("db//c").segments().is_err());
+        assert_matches!(Target::relative("db//c").segments(), Err(_));
     }
 
     #[test]

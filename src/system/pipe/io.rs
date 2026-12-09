@@ -3,13 +3,17 @@
 //! connection's own, for as long as it takes or within a time
 //! (`super::super::overlapped`), and cancellable from another thread
 //! ([`cancel`]). A read finding its peer gone is the end, `Ok(0)`.
-#![allow(unsafe_code)]
+#![expect(
+    unsafe_code,
+    reason = "a pipe is read, written and cancelled through Windows' overlapped C interface"
+)]
 
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 
 use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED, HANDLE};
 use windows_sys::Win32::System::IO::CancelIoEx;
 
+use crate::Locked;
 use crate::system::overlapped::{Event, On, code_of, waited};
 
 /// Read into `buffer` from `pipe`, waiting until something comes: how much
@@ -70,19 +74,22 @@ pub(crate) fn write(pipe: &OwnedHandle, event: &Event, bytes: &[u8]) -> std::io:
 /// clears `open` under its lock before its handle closes, so the handle
 /// cancelled is never one reused for something else.
 pub(crate) fn cancel(open: &std::sync::Mutex<Option<usize>>) {
-    let open = open
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let open = open.locked();
     if let Some(handle) = *open {
         // SAFETY: the handle is open — the lock it was read under is held,
         // and its connection clears it under that lock before it closes.
         unsafe { CancelIoEx(handle as HANDLE, std::ptr::null()) };
     }
+    // Held to here: the handle cancelled stays open until the cancel is made.
+    drop(open);
 }
 
 /// Whether `error` says the peer is gone.
 pub(crate) fn gone(error: &std::io::Error) -> bool {
-    code_of(error).is_some_and(|code| code == ERROR_BROKEN_PIPE || code == ERROR_PIPE_NOT_CONNECTED)
+    matches!(
+        code_of(error),
+        Some(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED)
+    )
 }
 
 /// The raw handle of `pipe`, as the system's calls take it.

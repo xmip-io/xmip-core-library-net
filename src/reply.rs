@@ -20,6 +20,10 @@ pub fn code(line: &str) -> Result<(u16, bool), NetError> {
     if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(not_one());
     }
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "three ASCII digits always read as a u16; the refusal stands for what cannot be"
+    )]
     let code: u16 = digits.parse().map_err(|_| not_one())?;
     if !(100..600).contains(&code) {
         return Err(not_one());
@@ -34,12 +38,22 @@ pub fn code(line: &str) -> Result<(u16, bool), NetError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn a_reply_code_opens_a_reply_line_and_says_whether_it_continues() {
-        assert_eq!(code("220 ready").expect("220"), (220, false));
-        assert_eq!(code("250-first").expect("250-"), (250, true));
-        assert_eq!(code("354").expect("bare"), (354, false));
+        assert_eq!(
+            code("220 ready").expect("a 220 reply should read"),
+            (220, false)
+        );
+        assert_eq!(
+            code("250-first").expect("a 250- reply should read"),
+            (250, true)
+        );
+        assert_eq!(
+            code("354").expect("the bare form should parse"),
+            (354, false)
+        );
     }
 
     #[test]
@@ -47,7 +61,7 @@ mod tests {
         for line in [
             "", "22", "hello", "999 no", "099 no", "+12 no", "2200 no", "22x ok",
         ] {
-            assert!(code(line).is_err(), "{line:?}");
+            assert_matches!(code(line), Err(_), "{line:?}");
         }
     }
 }

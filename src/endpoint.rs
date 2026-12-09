@@ -49,15 +49,18 @@ impl Schemes {
         self.plain.get(at).copied()
     }
 
-    /// The schemes as a refusal names them: `http:// or https://`.
+    /// The schemes as a refusal names them: `an http:// or https:// URL`.
     fn named(&self) -> String {
-        let named: Vec<String> = self
-            .plain
-            .iter()
-            .chain(self.secure)
-            .map(|scheme| format!("{scheme}://"))
-            .collect();
-        format!("an {} URL", named.join(" or "))
+        let mut named = String::from("an ");
+        for (at, scheme) in self.plain.iter().chain(self.secure).enumerate() {
+            if at > 0 {
+                named.push_str(" or ");
+            }
+            named.push_str(scheme);
+            named.push_str("://");
+        }
+        named.push_str(" URL");
+        named
     }
 }
 
@@ -98,7 +101,11 @@ impl Endpoint {
             .filter(|target| target.is(schemes.plain) || target.is(schemes.secure))
             .ok_or_else(|| NetError::new(format!("'{url}' is not {}", schemes.named())))?;
         let (host, port) = target.host_and_port()?;
-        let path = &target.absolute()[target.root().len()..];
+        // The root opens the absolute target, so the path is what follows.
+        let path = target
+            .absolute()
+            .get(target.root().len()..)
+            .unwrap_or_default();
 
         Ok(Self {
             secure: target.is(schemes.secure),
@@ -218,9 +225,10 @@ impl Endpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     fn read(url: &str) -> Endpoint {
-        Endpoint::parse(url).expect("an endpoint")
+        Endpoint::parse(url).expect("the endpoint should parse")
     }
 
     #[test]
@@ -269,7 +277,11 @@ mod tests {
 
     #[test]
     fn an_endpoint_that_is_not_one_is_refused_saying_why() {
-        let refused = |text: &str| Endpoint::parse(text).expect_err("refused").message;
+        let refused = |text: &str| {
+            Endpoint::parse(text)
+                .expect_err("the call should be refused")
+                .message
+        };
 
         assert!(refused("ftp://opa.example").contains("not an http:// or https:// URL"));
         assert!(refused("opa.example/orders").contains("not an http://"));
@@ -285,8 +297,10 @@ mod tests {
             plain: &["http", "as2"],
             secure: &["https", "as2s"],
         };
-        let plain = Endpoint::parse_under("as2://party:4080/as2?x=1#f", &AS2).expect("as2");
-        let secure = Endpoint::parse_under("AS2S://party/as2", &AS2).expect("as2s");
+        let plain = Endpoint::parse_under("as2://party:4080/as2?x=1#f", &AS2)
+            .expect("the as2 endpoint should parse");
+        let secure = Endpoint::parse_under("AS2S://party/as2", &AS2)
+            .expect("the as2s endpoint should parse");
 
         assert_eq!(
             (plain.secure(), plain.port(), plain.path()),
@@ -295,15 +309,17 @@ mod tests {
         assert_eq!((secure.secure(), secure.port()), (true, 443));
         assert_eq!(read("http://h?x=1").path(), "/?x=1");
         assert_eq!(read("http://user@h/x").host(), "h");
-        let refused = Endpoint::parse_under("as4://h/x", &AS2).expect_err("not as2");
+        let refused = Endpoint::parse_under("as4://h/x", &AS2)
+            .expect_err("a scheme other than as2 should be refused");
         assert!(
             refused
                 .message
                 .contains("http:// or as2:// or https:// or as2s://"),
             "{refused}"
         );
-        assert!(
-            Endpoint::parse("as2://h/x").is_err(),
+        assert_matches!(
+            Endpoint::parse("as2://h/x"),
+            Err(_),
             "HTTP alone knows no alias"
         );
     }
@@ -323,9 +339,11 @@ mod tests {
 
     #[test]
     fn a_client_without_tls_refuses_https_saying_so() {
-        let refused = read("https://opa.example").plain().expect_err("refused");
+        let refused = read("https://opa.example")
+            .plain()
+            .expect_err("the call should be refused");
 
         assert!(refused.message.contains("plain HTTP/1.1 only"), "{refused}");
-        assert!(read("http://opa.example").plain().is_ok());
+        assert_matches!(read("http://opa.example").plain(), Ok(_));
     }
 }

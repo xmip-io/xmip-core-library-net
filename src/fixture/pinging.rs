@@ -11,8 +11,9 @@
 
 use std::io::{Cursor, Read, Write};
 use std::ops::Range;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
+use crate::Locked;
 use crate::http2::PREFACE;
 use crate::http2::error::ErrorCode;
 use crate::http2::frame::{self, ACK, END_HEADERS, END_STREAM, Frame, Kind, MAX_FRAME_SIZE_LIMIT};
@@ -31,6 +32,19 @@ pub struct Pinging {
     written: Arc<Mutex<Vec<u8>>>,
 }
 
+impl std::fmt::Debug for Pinging {
+    /// Its runs and what was written to it; of what is done between the
+    /// runs, whether it is still to come.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pinging")
+            .field("before", &self.before)
+            .field("after", &self.after)
+            .field("between_to_come", &self.between.is_some())
+            .field("written", &self.written)
+            .finish()
+    }
+}
+
 impl Pinging {
     /// Runs of `pings` `PING`s each, `between` done between them.
     ///
@@ -38,13 +52,17 @@ impl Pinging {
     ///
     /// Never: a frame is written into memory.
     #[must_use]
+    #[expect(
+        clippy::expect_used,
+        reason = "a frame written into memory has nowhere to fail"
+    )]
     pub fn new(pings: u64, between: Between) -> Self {
         let mut before = PREFACE.to_vec();
         let settings = Frame::new(Kind::Settings, 0, 0, Vec::new());
-        frame::write(&mut before, &settings).expect("written into memory");
+        frame::write(&mut before, &settings).expect("a frame should be written into memory");
         let mut after = Vec::new();
         run(&mut before, 0..pings);
-        run(&mut after, pings..pings * 2);
+        run(&mut after, pings..pings.saturating_mul(2));
         // GET, http, `/`: from the static table alone.
         let head = Frame::new(
             Kind::Headers,
@@ -52,7 +70,7 @@ impl Pinging {
             1,
             vec![0x82, 0x86, 0x84],
         );
-        frame::write(&mut after, &head).expect("written into memory");
+        frame::write(&mut after, &head).expect("a frame should be written into memory");
         Self {
             before: Cursor::new(before),
             after: Cursor::new(after),
@@ -83,8 +101,7 @@ impl Read for Pinging {
 
 impl Write for Pinging {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let mut written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
-        written.extend_from_slice(buf);
+        self.written.locked().extend_from_slice(buf);
         Ok(buf.len())
     }
 
@@ -96,8 +113,13 @@ impl Write for Pinging {
 /// Whether `written`, what a server wrote, ends the connection with
 /// `ENHANCE_YOUR_CALM`.
 #[must_use]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the frames are read out of the guarded octets, borrowed to the loop's end; nothing \
+              blocks under it"
+)]
 pub fn calmed(written: &Mutex<Vec<u8>>) -> bool {
-    let written = written.lock().unwrap_or_else(PoisonError::into_inner);
+    let written = written.locked();
     let mut octets = written.as_slice();
     let calm = ErrorCode::EnhanceYourCalm.code();
     while let Ok(Some(frame)) = frame::read(&mut octets, MAX_FRAME_SIZE_LIMIT) {
@@ -123,22 +145,27 @@ pub fn calmed(written: &Mutex<Vec<u8>>) -> bool {
 /// Where the client's preface, its request or its answers to the first run
 /// could not be read, or what goes before them not written: a test's far
 /// end, failing it.
+#[expect(
+    clippy::expect_used,
+    reason = "test support alone: a client that does not speak as the test needs fails it"
+)]
 pub fn answering(mut stream: impl Read + Write, pings: u64, between: Between) {
     let mut preface = [0u8; PREFACE.len()];
     stream
         .read_exact(&mut preface)
-        .expect("the client's preface");
+        .expect("the client's preface should be read");
     assert_eq!(
         &preface, PREFACE,
         "a client speaking HTTP/2 by prior knowledge"
     );
     let settings = Frame::new(Kind::Settings, 0, 0, Vec::new());
-    frame::write(&mut stream, &settings).expect("SETTINGS written");
+    frame::write(&mut stream, &settings).expect("the SETTINGS should be written");
     let request = loop {
-        let frame = next(&mut stream).expect("the client's request");
+        let frame = next(&mut stream).expect("the client's request should be read");
         if frame.kind == Kind::Settings && !frame.has(ACK) {
             let acknowledged = Frame::new(Kind::Settings, ACK, 0, Vec::new());
-            frame::write(&mut stream, &acknowledged).expect("SETTINGS acknowledged");
+            frame::write(&mut stream, &acknowledged)
+                .expect("the SETTINGS acknowledgement should be written");
         }
         if matches!(frame.kind, Kind::Headers | Kind::Data) && frame.has(END_STREAM) {
             break frame.stream;
@@ -146,30 +173,38 @@ pub fn answering(mut stream: impl Read + Write, pings: u64, between: Between) {
     };
     let mut first = Vec::new();
     run(&mut first, 0..pings);
-    stream.write_all(&first).expect("the first run written");
+    stream
+        .write_all(&first)
+        .expect("the first run should be written");
     let mut answered = 0;
     while answered < pings {
-        let frame = next(&mut stream).expect("the client's answers to the first run");
+        let frame =
+            next(&mut stream).expect("the client's answers to the first run should be read");
         if frame.kind == Kind::Ping && frame.has(ACK) {
-            answered += 1;
+            answered = answered.saturating_add(1);
         }
     }
     between();
     // What the client may refuse midway and close the connection on.
     let mut second = Vec::new();
-    run(&mut second, pings..pings * 2);
+    run(&mut second, pings..pings.saturating_mul(2));
     // `:status 200` from the static table alone.
     let ok = Frame::new(Kind::Headers, END_HEADERS | END_STREAM, request, vec![0x88]);
-    frame::write(&mut second, &ok).expect("written into memory");
+    frame::write(&mut second, &ok).expect("a frame should be written into memory");
     if stream.write_all(&second).is_ok() {
         while next(&mut stream).is_some() {}
     }
 }
 
 /// A `PING` numbered by each of `numbers`, written into `into`.
+#[expect(
+    clippy::expect_used,
+    reason = "a frame written into memory has nowhere to fail"
+)]
 fn run(into: &mut Vec<u8>, numbers: Range<u64>) {
     for n in numbers {
-        frame::write(into, &Frame::ping(n.to_be_bytes(), false)).expect("written into memory");
+        frame::write(into, &Frame::ping(n.to_be_bytes(), false))
+            .expect("a frame should be written into memory");
     }
 }
 

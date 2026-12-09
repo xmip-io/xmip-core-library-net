@@ -12,29 +12,39 @@ use crate::http2::error::Violation;
 pub fn encoded_len(input: &[u8]) -> usize {
     let bits: usize = input
         .iter()
-        .map(|&octet| usize::from(CODES[usize::from(octet)].1))
+        .map(|&octet| usize::from(code_of(octet).1))
         .sum();
     bits.div_ceil(8)
 }
 
 /// Append `input`, encoded.
 pub fn encode(input: &[u8], out: &mut Vec<u8>) {
+    // At most seven bits wait between octets, so a code of thirty bits
+    // shifted in never pushes one still waiting past the 64.
     let mut pending: u64 = 0;
     let mut held = 0u32;
     for &octet in input {
-        let (code, bits) = CODES[usize::from(octet)];
-        pending = (pending << bits) | u64::from(code);
-        held += u32::from(bits);
-        while held >= 8 {
-            held -= 8;
-            out.push(low_octet(pending >> held));
+        let (code, bits) = code_of(octet);
+        pending = pending.wrapping_shl(u32::from(bits)) | u64::from(code);
+        held = held.saturating_add(u32::from(bits));
+        while let Some(left) = held.checked_sub(8) {
+            held = left;
+            out.push(low_octet(pending.wrapping_shr(held)));
         }
     }
     if held > 0 {
         // The padding is the most significant bits of EOS: all ones.
-        let pad = 8 - held;
-        out.push(low_octet((pending << pad) | ((1 << pad) - 1)));
+        let pad = 8u32.saturating_sub(held);
+        out.push(low_octet(
+            pending.wrapping_shl(pad) | 0xff_u64.wrapping_shr(held),
+        ));
     }
+}
+
+/// The code of `octet`, aligned to its least significant bit, and its
+/// length in bits.
+fn code_of(octet: u8) -> (u32, u8) {
+    CODES.get(usize::from(octet)).copied().unwrap_or_default()
 }
 
 /// `input`, decoded.
@@ -46,16 +56,19 @@ pub fn encode(input: &[u8], out: &mut Vec<u8>) {
 /// (section 5.2).
 pub fn decode(input: &[u8]) -> Result<Vec<u8>, Violation> {
     let tree = tree();
-    let mut out = Vec::with_capacity(input.len() * 8 / 5);
+    let mut out = Vec::with_capacity(input.len().saturating_mul(8) / 5);
     let mut node = 0usize;
     let mut depth = 0u32;
     let mut all_ones = true;
     for &octet in input {
-        for shift in (0..8).rev() {
-            let bit = (octet >> shift) & 1;
+        for shift in (0..8u32).rev() {
+            let bit = octet.wrapping_shr(shift) & 1;
             all_ones &= bit == 1;
-            depth += 1;
-            match tree[node][usize::from(bit)] {
+            depth = depth.saturating_add(1);
+            let branch = tree
+                .get(node)
+                .and_then(|branches| branches.get(usize::from(bit)));
+            match branch.copied().unwrap_or(Branch::None) {
                 Branch::Node(next) => node = next,
                 Branch::Leaf(EOS) => {
                     return Err(Violation::compression("a Huffman string holds EOS"));
@@ -92,18 +105,25 @@ fn tree() -> &'static [[Branch; 2]] {
         let mut nodes = vec![[Branch::None; 2]];
         for (symbol, &(code, bits)) in CODES.iter().enumerate() {
             let mut node = 0;
-            for level in (0..bits).rev() {
-                let bit = usize::from((code >> level) & 1 == 1);
+            for level in (0..u32::from(bits)).rev() {
+                let bit = usize::from(code.wrapping_shr(level) & 1 == 1);
+                let fresh = nodes.len();
+                let Some(slot) = nodes
+                    .get_mut(node)
+                    .and_then(|branches| branches.get_mut(bit))
+                else {
+                    break;
+                };
                 if level == 0 {
-                    nodes[node][bit] = Branch::Leaf(symbol);
+                    *slot = Branch::Leaf(symbol);
                     break;
                 }
-                node = if let Branch::Node(next) = nodes[node][bit] {
+                node = if let Branch::Node(next) = *slot {
                     next
                 } else {
+                    *slot = Branch::Node(fresh);
                     nodes.push([Branch::None; 2]);
-                    nodes[node][bit] = Branch::Node(nodes.len() - 1);
-                    nodes.len() - 1
+                    fresh
                 };
             }
         }
@@ -119,13 +139,18 @@ fn low_octet(bits: u64) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     fn hex(text: &str) -> Vec<u8> {
         let digits: Vec<u8> = text.bytes().filter(u8::is_ascii_hexdigit).collect();
         digits
             .chunks(2)
             .map(|pair| {
-                u8::from_str_radix(std::str::from_utf8(pair).expect("ascii"), 16).expect("hex")
+                u8::from_str_radix(
+                    std::str::from_utf8(pair).expect("the hex should be ASCII"),
+                    16,
+                )
+                .expect("the pair should be hex")
             })
             .collect()
     }
@@ -154,7 +179,11 @@ mod tests {
             encode(text.as_bytes(), &mut out);
             assert_eq!(out, hex(wire), "{text}");
             assert_eq!(encoded_len(text.as_bytes()), out.len(), "{text}");
-            assert_eq!(decode(&out).expect("decoded"), text.as_bytes(), "{text}");
+            assert_eq!(
+                decode(&out).expect("the input should decode"),
+                text.as_bytes(),
+                "{text}"
+            );
         }
     }
 
@@ -163,13 +192,16 @@ mod tests {
         let every: Vec<u8> = (0..=255).collect();
         let mut out = Vec::new();
         encode(&every, &mut out);
-        assert_eq!(decode(&out).expect("decoded"), every);
+        assert_eq!(decode(&out).expect("the input should decode"), every);
         // '0' is 00000 in five bits; three zero bits of padding are not EOS.
-        assert!(decode(&[0b0000_0000]).is_err());
+        assert_matches!(decode(&[0b0000_0000]), Err(_));
         // A whole octet of ones is padding longer than seven bits.
-        assert!(decode(&[0b0000_0111, 0xff]).is_err());
+        assert_matches!(decode(&[0b0000_0111, 0xff]), Err(_));
         // EOS itself, thirty ones.
-        assert!(decode(&[0xff, 0xff, 0xff, 0xff]).is_err());
-        assert_eq!(decode(&[]).expect("empty"), [] as [u8; 0]);
+        assert_matches!(decode(&[0xff, 0xff, 0xff, 0xff]), Err(_));
+        assert_eq!(
+            decode(&[]).expect("an empty input should decode"),
+            [] as [u8; 0]
+        );
     }
 }
