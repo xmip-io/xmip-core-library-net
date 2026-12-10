@@ -106,7 +106,7 @@ mod tests {
             proxy: proxy.local_addr().expect("address").to_string(),
             asked: Mutex::new(Vec::new()),
         });
-        reach_by(Some(routing.clone()));
+        reach_by(Some(Arc::clone(&routing)));
         let within = Some(Duration::from_secs(5));
         let tunneled = reach("far.example:443", within).expect("through the proxy");
         assert_eq!(tunneled.peer_addr().ok(), proxy.local_addr().ok());
@@ -122,7 +122,7 @@ mod tests {
         reach_by(None);
         let unlent = reach(&direct.local_addr().expect("address").to_string(), within);
         assert!(unlent.is_ok(), "nothing lent: connected directly");
-        let asked = routing.asked.lock().unwrap_or_else(PoisonError::into_inner);
+        let asked = routing.asked.lock().unwrap_or_else(PoisonError::into_inner).clone();
         assert_eq!(
             asked.len(),
             2,
