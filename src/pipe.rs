@@ -31,6 +31,11 @@ cfg_select! {
 /// where it already is a path, `\\.\pipe\<name>` on Windows otherwise, and
 /// a file in the temporary directory on Unix otherwise.
 #[must_use]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a named endpoint on Unix is a file in the temporary directory, as one on \
+              Windows is under \\\\.\\pipe (rust-style.md 5f)"
+)]
 pub fn path_of(name: &str) -> PathBuf {
     if name.contains('/') || name.contains(char::from(92)) {
         return PathBuf::from(name);
@@ -56,6 +61,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "asserts where a bare name lands on Unix"
+    )]
     fn a_bare_name_becomes_the_systems_path_and_a_path_stays() {
         let bare = path_of("orders");
         if cfg!(windows) {
