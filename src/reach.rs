@@ -106,7 +106,7 @@ mod tests {
             proxy: proxy.local_addr().expect("address").to_string(),
             asked: Mutex::new(Vec::new()),
         });
-        reach_by(Some(Arc::clone(&routing)));
+        reach_by(Some(Arc::<Routing>::clone(&routing)));
         let within = Some(Duration::from_secs(5));
         let tunneled = reach("far.example:443", within).expect("through the proxy");
         assert_eq!(tunneled.peer_addr().ok(), proxy.local_addr().ok());
