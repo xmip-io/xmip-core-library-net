@@ -111,12 +111,22 @@ mod tests {
         let tunneled = reach("far.example:443", within).expect("through the proxy");
         assert_eq!(tunneled.peer_addr().ok(), proxy.local_addr().ok());
         let reached = reach(&direct.local_addr().expect("address").to_string(), within);
-        assert_eq!(reached.expect("direct").peer_addr().ok(), direct.local_addr().ok());
-        assert!(reach("far.example", within).is_err(), "no port: connected, unresolvable");
+        assert_eq!(
+            reached.expect("direct").peer_addr().ok(),
+            direct.local_addr().ok()
+        );
+        assert!(
+            reach("far.example", within).is_err(),
+            "no port: connected, unresolvable"
+        );
         reach_by(None);
         let unlent = reach(&direct.local_addr().expect("address").to_string(), within);
         assert!(unlent.is_ok(), "nothing lent: connected directly");
         let asked = routing.asked.lock().unwrap_or_else(PoisonError::into_inner);
-        assert_eq!(asked.len(), 2, "routed while lent, a portless target never: {asked:?}");
+        assert_eq!(
+            asked.len(),
+            2,
+            "routed while lent, a portless target never: {asked:?}"
+        );
     }
 }
