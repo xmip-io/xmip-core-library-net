@@ -141,21 +141,24 @@ pub fn write_fields<'a>(
     head: &mut String,
     fields: impl IntoIterator<Item = &'a (String, String)>,
 ) -> Result<(), NetError> {
-    let mut lines = String::new();
+    let start = head.len();
     for (name, value) in fields {
-        field(name, value)?;
-        lines.push_str(name);
-        lines.push_str(": ");
-        lines.push_str(value);
-        lines.push_str("\r\n");
+        if let Err(refused) = field(name, value) {
+            head.truncate(start);
+            return Err(refused);
+        }
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
     }
-    head.push_str(&lines);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
     use std::fmt::Write;
 
     #[test]
@@ -165,13 +168,14 @@ mod tests {
             ("EXT".to_string(), String::new()),
         ];
         let mut head = String::from("NOTIFY * HTTP/1.1\r\n");
-        write_fields(&mut head, &written).expect("written");
+        write_fields(&mut head, &written).expect("the write should succeed");
         assert_eq!(head, "NOTIFY * HTTP/1.1\r\nHost: x\r\nEXT: \r\n");
         head.push_str("\r\n");
-        let read = read_head(&mut head.as_bytes()).expect("read");
-        assert_eq!(fields(&read[1..]).expect("fields"), written);
+        let read = read_head(&mut head.as_bytes()).expect("the read should succeed");
+        assert_eq!(fields(&read[1..]).expect("the fields should read"), written);
         assert_eq!(
-            fields(&["no colon".to_string()]).expect("passed over"),
+            fields(&["no colon".to_string()])
+                .expect("a line without a colon should be passed over"),
             [] as [(String, String); 0]
         );
     }
@@ -189,7 +193,9 @@ mod tests {
             "X-Said: a\rContent-Length: 3",
             "X-Said: a\0b",
         ] {
-            let refused = fields(&[line.to_string()]).expect_err(line);
+            let Err(refused) = fields(&[line.to_string()]) else {
+                panic!("{line:?} should be refused");
+            };
             assert_eq!(refused.io, None, "the peer's failure: {line:?}");
         }
         assert!("!#$%&'*+-.^_`|~0aZ".chars().all(token_character));
@@ -216,13 +222,16 @@ mod tests {
                 (name.to_string(), value.to_string()),
             ];
             let mut head = String::from("GET / HTTP/1.1\r\n");
-            let refused = write_fields(&mut head, &fields).expect_err(value);
+            let Err(refused) = write_fields(&mut head, &fields) else {
+                panic!("{name:?}: {value:?} should be refused");
+            };
             assert_eq!(refused.io, None, "{name:?}: {value:?}");
             assert!(refused.message.contains("field"), "{refused}");
             assert_eq!(head, "GET / HTTP/1.1\r\n", "nothing of it written");
         }
-        assert!(
-            field("X-Said", "a \tb\u{e9}").is_ok(),
+        assert_matches!(
+            field("X-Said", "a \tb\u{e9}"),
+            Ok(()),
             "space, tab, obs-text"
         );
     }
@@ -230,7 +239,7 @@ mod tests {
     #[test]
     fn a_head_ends_at_the_blank_line() {
         let mut reader = &b"POST / HTTP/1.1\r\nHost: x\r\n\r\nbody"[..];
-        let head = read_head(&mut reader).expect("read");
+        let head = read_head(&mut reader).expect("the read should succeed");
 
         assert_eq!(head.len(), 2);
         assert_eq!(reader, b"body");
@@ -241,16 +250,14 @@ mod tests {
         let mut flood = String::from("POST / HTTP/1.1\r\n");
 
         for n in 0..=MAX_HEADERS {
-            write!(flood, "X-{n}: v\r\n").expect("writing to a String cannot fail");
+            write!(flood, "X-{n}: v\r\n").expect("writing to a String should not fail");
         }
 
         flood.push_str("\r\n");
 
-        let failure = read_head(&mut flood.as_bytes()).expect_err("a peer misbehaving");
+        let failure =
+            read_head(&mut flood.as_bytes()).expect_err("a peer misbehaving should be refused");
 
-        assert!(
-            failure.io.is_none(),
-            "a protocol failure, not a connection's"
-        );
+        assert_matches!(failure.io, None, "a protocol failure, not a connection's");
     }
 }

@@ -37,7 +37,7 @@ cfg_select! {
               Windows is under \\\\.\\pipe (rust-style.md 5f)"
 )]
 pub fn path_of(name: &str) -> PathBuf {
-    if name.contains('/') || name.contains(char::from(92)) {
+    if name.contains(['/', '\\']) {
         return PathBuf::from(name);
     }
     if cfg!(windows) {
@@ -50,6 +50,7 @@ pub fn path_of(name: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
     use std::io::{Read, Write};
     use std::time::{Duration, Instant};
 
@@ -84,7 +85,7 @@ mod tests {
 
     #[test]
     fn an_accept_never_returns_without_a_client() {
-        let listener = Listener::bind(&fresh("nobody"), &[]).expect("made");
+        let listener = Listener::bind(&fresh("nobody"), &[]).expect("it should be made");
         for _ in 0..3 {
             let began = Instant::now();
             let Err(error) = listener.accept(Some(Duration::from_millis(50))) else {
@@ -106,16 +107,21 @@ mod tests {
         });
         let mut stream = listener
             .accept(Some(Duration::from_secs(5)))
-            .expect("accepted");
+            .expect("the connection should be accepted");
         let mut read = Vec::new();
-        stream.read_to_end(&mut read).expect("read");
-        writer.join().expect("the writer ends").expect("written");
+        stream
+            .read_to_end(&mut read)
+            .expect("the read should succeed");
+        writer
+            .join()
+            .expect("the writer should end")
+            .expect("the write should succeed");
         assert_eq!(read, b"late");
     }
 
     #[test]
     fn one_client_is_exactly_one_connection() {
-        let listener = Listener::bind(&fresh("one"), &[]).expect("made");
+        let listener = Listener::bind(&fresh("one"), &[]).expect("it should be made");
         for round in 0..20u8 {
             let path = listener.path().to_path_buf();
             let writer = std::thread::spawn(move || {
@@ -124,14 +130,20 @@ mod tests {
             });
             let mut stream = listener
                 .accept(Some(Duration::from_secs(5)))
-                .expect("accepted");
+                .expect("the connection should be accepted");
             let mut read = Vec::new();
-            stream.read_to_end(&mut read).expect("read to its end");
-            writer.join().expect("the writer ends").expect("written");
+            stream
+                .read_to_end(&mut read)
+                .expect("it should read to its end");
+            writer
+                .join()
+                .expect("the writer should end")
+                .expect("the write should succeed");
             assert_eq!(read, [round; 3], "the client's own connection, whole");
             let second = listener.accept(Some(Duration::from_millis(30)));
-            assert!(
-                second.is_err(),
+            assert_matches!(
+                second,
+                Err(_),
                 "round {round}: one client gave a second connection"
             );
         }
@@ -142,76 +154,99 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_client_that_closes_before_the_accept_is_one_empty_connection() {
-        let listener = Listener::bind(&fresh("gone"), &[]).expect("made");
-        drop(connect(listener.path(), Some(Duration::from_secs(5))).expect("connected"));
+        let listener = Listener::bind(&fresh("gone"), &[]).expect("it should be made");
+        drop(
+            connect(listener.path(), Some(Duration::from_secs(5)))
+                .expect("the connection should be made"),
+        );
         let mut stream = listener
             .accept(Some(Duration::from_secs(5)))
-            .expect("accepted");
+            .expect("the connection should be accepted");
         let mut read = Vec::new();
-        stream.read_to_end(&mut read).expect("read");
+        stream
+            .read_to_end(&mut read)
+            .expect("the read should succeed");
         assert_eq!(read, [] as [u8; 0]);
-        assert!(listener.accept(Some(Duration::from_millis(30))).is_err());
+        assert_matches!(listener.accept(Some(Duration::from_millis(30))), Err(_));
     }
 
     #[test]
     fn nothing_made_there_cannot_be_connected_to() {
         let error = connect(&fresh("unmade"), Some(Duration::from_millis(50)))
-            .err()
-            .expect("nothing there");
+            .expect_err("a pipe nothing made should refuse a connection");
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
     }
 
     #[cfg(windows)]
     #[test]
     fn a_caller_lends_its_account_for_identification_alone() {
-        let listener = Listener::bind(&fresh("lent"), &[]).expect("made");
+        let listener = Listener::bind(&fresh("lent"), &[]).expect("it should be made");
         let path = listener.path().to_path_buf();
         let client = std::thread::spawn(move || {
-            let mut stream = connect(&path, Some(Duration::from_secs(5))).expect("connected");
-            assert!(stream.lent().is_err(), "the client's end has no client");
-            stream.write_all(b"x").expect("written");
+            let mut stream = connect(&path, Some(Duration::from_secs(5)))
+                .expect("the connection should be made");
+            assert_matches!(stream.lent(), Err(_), "the client's end has no client");
+            stream.write_all(b"x").expect("the write should succeed");
             let mut back = [0u8; 1];
             stream.read_exact(&mut back).map(|()| back)
         });
-        let mut served = listener.accept(None).expect("accepted");
-        let (_, level) = served.lent().expect("lent");
+        let mut served = listener
+            .accept(None)
+            .expect("the connection should be accepted");
+        let (_, level) = served.lent().expect("the client's token should be lent");
         assert_eq!(level, IDENTIFICATION, "identification alone");
-        let caller = served.caller().expect("named");
+        let caller = served.caller().expect("the caller should be named");
         assert!(caller.contains('\\'), "DOMAIN\\user: {caller}");
         // This process's own account, by its token, is the one it lent.
-        assert_eq!(running_as().expect("this process's account"), caller);
+        assert_eq!(
+            running_as().expect("this process's account should be named"),
+            caller
+        );
         assert_eq!(served.peer_process(), Some(std::process::id()));
         let mut first = [0u8; 1];
-        served.read_exact(&mut first).expect("what was read ahead");
+        served
+            .read_exact(&mut first)
+            .expect("what was read ahead should be read again");
         assert_eq!(first, *b"x");
-        served.write_all(b"y").expect("answered");
+        served
+            .write_all(b"y")
+            .expect("the request should be answered");
         // The answer reaches the connection the caller made: one, not a
         // second opened behind it.
-        let heard = client.join().expect("the client ends");
-        assert_eq!(heard.expect("answered on its own connection"), *b"y");
+        let heard = client.join().expect("the client should end");
+        assert_eq!(
+            heard.expect("the request should be answered on its own connection"),
+            *b"y"
+        );
     }
 
     #[cfg(windows)]
     #[test]
     fn an_admitted_account_may_read_and_write_and_a_name_nobody_has_is_refused() {
-        let domain = std::env::var("USERDOMAIN").expect("a domain");
-        let user = std::env::var("USERNAME").expect("a user");
-        let sddl = openers(&[format!("{domain}\\{user}")]).expect("this test's account");
-        let always = openers(&[]).expect("none");
-        let admitted = sddl.strip_prefix(&always).expect("the openers first");
+        let domain = std::env::var("USERDOMAIN").expect("USERDOMAIN should be set");
+        let user = std::env::var("USERNAME").expect("USERNAME should be set");
+        let sddl = openers(&[format!("{domain}\\{user}")])
+            .expect("this test's account should be admitted");
+        let always = openers(&[]).expect("the empty case should be accepted");
+        let admitted = sddl
+            .strip_prefix(&always)
+            .expect("the openers should come first");
         assert!(admitted.starts_with("(A;;0x12008b;;;S-1-"), "{sddl}");
         assert!(admitted.ends_with(')') && admitted.matches('(').count() == 1);
         let nobody = openers(&["XMIP-NO-SUCH\\nobody-at-all".to_string()])
-            .expect_err("nobody has that name");
+            .expect_err("a name nobody has should be refused");
         assert!(nobody.contains("knows no account or group"), "{nobody}");
     }
 
     #[cfg(windows)]
     #[test]
     fn a_read_waiting_on_its_peer_is_ended_by_its_cancel() {
-        let listener = Listener::bind(&fresh("cancel"), &[]).expect("made");
-        let client = connect(listener.path(), Some(Duration::from_secs(5))).expect("connected");
-        let mut served = listener.accept(None).expect("accepted");
+        let listener = Listener::bind(&fresh("cancel"), &[]).expect("it should be made");
+        let client = connect(listener.path(), Some(Duration::from_secs(5)))
+            .expect("the connection should be made");
+        let mut served = listener
+            .accept(None)
+            .expect("the connection should be accepted");
         let cancel = served.cancel();
         let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let canceler = std::thread::spawn({
@@ -228,8 +263,8 @@ mod tests {
         let mut buffer = [0u8; 1];
         let read = served.read(&mut buffer);
         ended.store(true, std::sync::atomic::Ordering::Release);
-        canceler.join().expect("the canceler ends");
-        assert!(read.is_err(), "the cancel ends the read");
+        canceler.join().expect("the canceler should end");
+        assert_matches!(read, Err(_), "the cancel ends the read");
         drop(client);
     }
 }

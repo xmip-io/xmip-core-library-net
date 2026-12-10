@@ -118,7 +118,7 @@ impl<S: Read + Write> Connection<S> {
         }
         connection.together(|connection| -> Result<(), NetError> {
             connection.emit(&Frame::new(Kind::Settings, 0, 0, local.encode()))?;
-            let opened = limits.window() - DEFAULT_WINDOW;
+            let opened = limits.window().saturating_sub(DEFAULT_WINDOW);
             if opened > 0 {
                 connection.receive.grant(opened)?;
                 connection.emit(&Frame::window_update(0, opened))?;
@@ -147,8 +147,7 @@ impl<S: Read + Write> Connection<S> {
     /// Where the connection broke.
     pub(super) fn emit(&mut self, frame: &Frame) -> Result<(), NetError> {
         if let Some(held) = self.held.as_mut() {
-            held.extend_from_slice(&frame.encode());
-            return Ok(());
+            return frame.encode_into(held);
         }
         frame::write(&mut self.io, frame)?;
         self.io
@@ -249,7 +248,7 @@ impl<S: Read + Write> Connection<S> {
             let open = self.open_window(id)?;
             let most = (self.remote.max_frame_size as usize).min(open);
             if most == 0 && !rest.is_empty() {
-                self.stalls += 1;
+                self.stalls = self.stalls.saturating_add(1);
                 self.release()?;
                 if !self.pump()? {
                     return Err(NetError::new(
@@ -325,6 +324,11 @@ impl<S: Read + Write> Connection<S> {
     /// End the connection over `violation`: a `GOAWAY` carrying its code,
     /// and the failure the caller returns.
     pub(super) fn fail(&mut self, violation: Violation) -> NetError {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the violation is the failure returned; a GOAWAY that cannot be written \
+                      adds nothing to it"
+        )]
         let _ = self.go_away(violation.code, &violation.message);
         violation.into()
     }

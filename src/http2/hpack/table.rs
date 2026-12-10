@@ -80,7 +80,9 @@ const OVERHEAD: usize = 32;
 /// list against `SETTINGS_MAX_HEADER_LIST_SIZE` (RFC 9113 section 6.5.2).
 #[must_use]
 pub const fn cost(name: &str, value: &str) -> usize {
-    name.len() + value.len() + OVERHEAD
+    name.len()
+        .saturating_add(value.len())
+        .saturating_add(OVERHEAD)
 }
 
 /// Where a field was found: the index of the whole field, or only of its
@@ -133,11 +135,11 @@ impl Table {
     ///
     /// A `COMPRESSION_ERROR` for 0 or an index past the table's end.
     pub fn get(&self, index: usize) -> Result<(&str, &str), Violation> {
-        if let Some(&(name, value)) = index.checked_sub(1).and_then(|at| STATIC.get(at)) {
+        let at = index.checked_sub(1);
+        if let Some(&(name, value)) = at.and_then(|at| STATIC.get(at)) {
             return Ok((name, value));
         }
-        index
-            .checked_sub(STATIC.len() + 1)
+        at.and_then(|at| at.checked_sub(STATIC.len()))
             .and_then(|at| self.entries.get(at))
             .map(|(name, value)| (name.as_str(), value.as_str()))
             .ok_or_else(|| Violation::compression(format!("no header at index {index}")))
@@ -148,8 +150,8 @@ impl Table {
     #[must_use]
     pub fn find(&self, name: &str, value: &str) -> Option<Found> {
         let dynamic = || self.entries.iter().enumerate();
-        let at_static = |at: usize| at + 1;
-        let at_dynamic = |at: usize| at + STATIC.len() + 1;
+        let at_static = |at: usize| at.saturating_add(1);
+        let at_dynamic = |at: usize| at_static(at).saturating_add(STATIC.len());
         STATIC
             .iter()
             .position(|&(n, v)| n == name && v == value)
@@ -179,7 +181,7 @@ impl Table {
         let cost = cost(&name, &value);
         self.evict(self.max_size.saturating_sub(cost));
         if cost <= self.max_size {
-            self.size += cost;
+            self.size = self.size.saturating_add(cost);
             self.entries.push_front((name, value));
         }
     }
@@ -194,7 +196,7 @@ impl Table {
     fn evict(&mut self, room: usize) {
         while self.size > room {
             match self.entries.pop_back() {
-                Some((name, value)) => self.size -= cost(&name, &value),
+                Some((name, value)) => self.size = self.size.saturating_sub(cost(&name, &value)),
                 None => break,
             }
         }
@@ -204,16 +206,30 @@ impl Table {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn the_static_table_is_appendix_a_and_the_dynamic_follows_it() {
         let mut table = Table::new(4096);
-        assert_eq!(table.get(1).expect("1"), (":authority", ""));
-        assert_eq!(table.get(61).expect("61"), ("www-authenticate", ""));
-        assert!(table.get(0).is_err());
-        assert!(table.get(62).is_err());
+        assert_eq!(
+            table.get(1).expect("index 1 should be in the static table"),
+            (":authority", "")
+        );
+        assert_eq!(
+            table
+                .get(61)
+                .expect("index 61 should be in the static table"),
+            ("www-authenticate", "")
+        );
+        assert_matches!(table.get(0), Err(_));
+        assert_matches!(table.get(62), Err(_));
         table.insert("custom-key".into(), "custom-header".into());
-        assert_eq!(table.get(62).expect("62"), ("custom-key", "custom-header"));
+        assert_eq!(
+            table
+                .get(62)
+                .expect("index 62 should be in the dynamic table"),
+            ("custom-key", "custom-header")
+        );
         assert_eq!(table.size(), 55);
         assert_eq!(table.find(":method", "GET"), Some(Found::Field(2)));
         assert_eq!(table.find(":method", "PUT"), Some(Found::Name(2)));
@@ -231,7 +247,13 @@ mod tests {
         table.insert("a".into(), "1".repeat(20)); // 53
         table.insert("b".into(), "2".repeat(20)); // 53: evicts a
         assert_eq!(table.dynamic().count(), 1);
-        assert_eq!(table.get(62).expect("b").0, "b");
+        assert_eq!(
+            table
+                .get(62)
+                .expect("the newest entry should be in the dynamic table")
+                .0,
+            "b"
+        );
         table.resize(40);
         assert_eq!((table.size(), table.dynamic().count()), (0, 0));
         table.resize(100);

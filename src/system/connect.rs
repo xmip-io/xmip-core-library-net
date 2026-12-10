@@ -16,7 +16,10 @@
 //! is bounded only by the system's wait for a SYN, which Windows never
 //! keeps under 300 ms, so a caller's shorter time would pass; `ConnectEx`
 //! is cancelled at the caller's time, to the millisecond.
-#![allow(unsafe_code)]
+#![expect(
+    unsafe_code,
+    reason = "a TCP socket is made, told its wait and connected through Winsock's C interface"
+)]
 
 use std::io;
 use std::net::{SocketAddr, TcpStream};
@@ -330,6 +333,7 @@ fn last() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
     use std::net::TcpListener;
 
     /// Whether `socket`'s connect is set to end on an unreachable host:
@@ -337,7 +341,7 @@ mod tests {
     fn ends_on_unreachable(socket: SOCKET) -> bool {
         use windows_sys::Win32::Networking::WinSock::getsockopt;
         let mut on: u32 = 0;
-        let mut size = i32::try_from(size_of::<u32>()).expect("fits");
+        let mut size = i32::try_from(size_of::<u32>()).expect("the value should fit");
         // SAFETY: `on` and `size` are writable and outlive the call, `size`
         // saying how much `on` holds; Windows writes one byte of it.
         let read = unsafe {
@@ -360,8 +364,8 @@ mod tests {
     #[test]
     fn a_socket_made_for_an_attempt_takes_its_wait_connect_ex_and_the_unreachable_rule() {
         let address = crate::fixture::unheld();
-        let (_stream, socket) = made(&address).expect("made");
-        assert!(connect_ex(socket).is_some(), "ConnectEx given");
+        let (_stream, socket) = made(&address).expect("it should be made");
+        assert_matches!(connect_ex(socket), Some(_), "ConnectEx given");
         assert!(!ends_on_unreachable(socket), "off until it is set");
         ended_on_unreachable(socket);
         assert!(ends_on_unreachable(socket));
@@ -372,23 +376,34 @@ mod tests {
 
     #[test]
     fn an_attempt_connects_bounded_and_unbounded_on_either_family() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let open = listener.local_addr().expect("address");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("the bind should succeed");
+        let open = listener
+            .local_addr()
+            .expect("the listener should have an address");
         for within in [Some(Duration::from_secs(5)), None] {
-            let stream = attempt(&open, Duration::from_secs(1), within).expect("connected");
-            assert_eq!(stream.peer_addr().expect("peer"), open, "{within:?}");
+            let stream = attempt(&open, Duration::from_secs(1), within)
+                .expect("the connection should be made");
+            assert_eq!(
+                stream.peer_addr().expect("the peer should be known"),
+                open,
+                "{within:?}"
+            );
         }
-        let v6 = TcpListener::bind("[::1]:0").expect("bind");
-        let open = v6.local_addr().expect("address");
-        let stream = attempt(&open, Duration::from_secs(1), None).expect("connected");
-        assert_eq!(stream.peer_addr().expect("peer"), open);
+        let v6 = TcpListener::bind("[::1]:0").expect("the bind should succeed");
+        let open = v6
+            .local_addr()
+            .expect("the listener should have an address");
+        let stream =
+            attempt(&open, Duration::from_secs(1), None).expect("the connection should be made");
+        assert_eq!(stream.peer_addr().expect("the peer should be known"), open);
     }
 
     #[test]
     fn a_refusal_is_said_with_its_kind_bounded_and_unbounded() {
         let nobody = crate::fixture::unheld();
         for within in [Some(Duration::from_secs(5)), None] {
-            let refused = attempt(&nobody, Duration::from_secs(1), within).expect_err("refused");
+            let refused = attempt(&nobody, Duration::from_secs(1), within)
+                .expect_err("the call should be refused");
             assert_eq!(
                 refused.kind(),
                 io::ErrorKind::ConnectionRefused,

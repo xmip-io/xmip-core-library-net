@@ -65,45 +65,55 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn a_message_is_one_line_and_blank_lines_between_carry_nothing() {
         let mut wire = Vec::new();
 
-        write(&mut wire, &json!({"id": 1, "text": "a\nb"})).expect("writes");
+        write(&mut wire, &json!({"id": 1, "text": "a\nb"})).expect("the write should succeed");
         wire.extend_from_slice(b"\r\n   \n");
-        write(&mut wire, &json!({"id": 2})).expect("writes");
+        write(&mut wire, &json!({"id": 2})).expect("the write should succeed");
 
         assert_eq!(String::from_utf8_lossy(&wire).lines().count(), 4);
 
         let mut reader = Cursor::new(wire);
-        let first = read(&mut reader).expect("reads").expect("a line");
+        let first = read(&mut reader)
+            .expect("the read should succeed")
+            .expect("a line should be there");
 
         assert_eq!(
             super::super::parse(&first),
             Ok(json!({"id": 1, "text": "a\nb"}))
         );
         assert_eq!(
-            read(&mut reader).expect("reads").as_deref(),
+            read(&mut reader)
+                .expect("the read should succeed")
+                .as_deref(),
             Some(r#"{"id":2}"#)
         );
-        assert_eq!(read(&mut reader).expect("reads"), None);
+        assert_eq!(read(&mut reader).expect("the read should succeed"), None);
     }
 
     #[test]
     fn a_message_written_as_text_keeps_its_order_and_holds_no_line_feed() {
         let mut wire = Vec::new();
 
-        write_text(&mut wire, r#"{"jsonrpc":"2.0","id":1}"#).expect("writes");
+        write_text(&mut wire, r#"{"jsonrpc":"2.0","id":1}"#).expect("the write should succeed");
 
         assert_eq!(wire, b"{\"jsonrpc\":\"2.0\",\"id\":1}\n");
-        assert!(write_text(&mut wire, "{\n}").is_err());
+        assert_matches!(write_text(&mut wire, "{\n}"), Err(_));
     }
 
     #[test]
     fn a_line_that_is_not_json_is_still_a_line_and_its_answer_the_caller_s() {
         let mut reader = Cursor::new(b"{nope\n".to_vec());
 
-        assert_eq!(read(&mut reader).expect("reads").as_deref(), Some("{nope"));
+        assert_eq!(
+            read(&mut reader)
+                .expect("the read should succeed")
+                .as_deref(),
+            Some("{nope")
+        );
     }
 }

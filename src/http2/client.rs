@@ -3,6 +3,7 @@
 //! body and trailers — and one request after another on the same
 //! connection until either side goes away.
 
+use std::fmt;
 use std::io::{self, ErrorKind, Read, Write};
 
 use super::Now;
@@ -112,7 +113,7 @@ impl<S: Read + Write> Client<S> {
         if id > MAX_STREAM_ID {
             return Err(NetError::new("the connection has used every stream it has"));
         }
-        self.next += 2;
+        self.next = id.saturating_add(2);
         self.connection.open(id);
         Ok(id)
     }
@@ -167,12 +168,6 @@ impl<S: Read + Write> Client<S> {
         self.connection.goaway.is_some()
     }
 
-    /// What the connection rides on, for a caller that keeps state there —
-    /// a watched connection's clock of when its peer last spoke.
-    pub fn io_mut(&mut self) -> &mut S {
-        &mut self.connection.io
-    }
-
     /// How often a request's body waited for the server to open a window.
     #[must_use]
     pub const fn stalls(&self) -> usize {
@@ -182,7 +177,21 @@ impl<S: Read + Write> Client<S> {
     /// Say goodbye with a `GOAWAY` and let the connection go. A server
     /// already gone is not a failure: every answer was read.
     pub fn close(mut self) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "a server already gone is not a failure: every answer was read"
+        )]
         let _ = self.connection.go_away(ErrorCode::NoError, "");
+    }
+}
+
+impl<S: Read + Write> fmt::Debug for Client<S> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Client")
+            .field("scheme", &self.scheme)
+            .field("next", &self.next)
+            .finish_non_exhaustive()
     }
 }
 

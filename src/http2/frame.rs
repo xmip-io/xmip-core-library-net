@@ -2,10 +2,12 @@
 //! length, a type, flags and a 31-bit stream identifier — and the payload,
 //! with the layout of each of the ten types of section 6 written and read.
 
-use std::io::{ErrorKind, Read, Write};
+use std::error::Error;
+use std::fmt;
+use std::io::{Read, Write};
 
 use super::error::{ErrorCode, Violation};
-use crate::NetError;
+use crate::{NetError, read};
 
 /// The octets of a frame's header.
 pub const HEADER_LEN: usize = 9;
@@ -150,20 +152,41 @@ impl Frame {
 
     /// The frame as the wire carries it.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Never for a payload the caller sized to the peer's maximum, which
-    /// is at most 2^24 - 1.
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
-        let length = u32::try_from(self.payload.len()).expect("a frame is under 2^24 octets");
-        let mut out = Vec::with_capacity(HEADER_LEN + self.payload.len());
-        out.extend_from_slice(&length.to_be_bytes()[1..]);
+    /// As [`Frame::encode_into`].
+    pub fn encode(&self) -> Result<Vec<u8>, NetError> {
+        let mut out = Vec::new();
+        self.encode_into(&mut out)?;
+        Ok(out)
+    }
+
+    /// The frame as the wire carries it, appended to `out`.
+    ///
+    /// # Errors
+    ///
+    /// Where the payload is over [`MAX_FRAME_SIZE_LIMIT`], which a frame's
+    /// 24-bit length cannot state: nothing is appended. Until 2026-12-09 the
+    /// length's top octet was dropped, and such a frame went out stating a
+    /// length it did not have.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), NetError> {
+        let Some(length) = u32::try_from(self.payload.len())
+            .ok()
+            .filter(|length| *length <= MAX_FRAME_SIZE_LIMIT)
+        else {
+            return Err(NetError::new(format!(
+                "a frame of {} octets, over the {MAX_FRAME_SIZE_LIMIT} its length can state",
+                self.payload.len()
+            )));
+        };
+        let [_, length @ ..] = length.to_be_bytes();
+        out.reserve(HEADER_LEN.saturating_add(self.payload.len()));
+        out.extend_from_slice(&length);
         out.push(self.kind.code());
         out.push(self.flags);
         out.extend_from_slice(&(self.stream & MAX_STREAM_ID).to_be_bytes());
         out.extend_from_slice(&self.payload);
-        out
+        Ok(())
     }
 
     /// The content of a `DATA`, `HEADERS` or `PUSH_PROMISE` without its
@@ -174,7 +197,7 @@ impl Frame {
     ///
     /// A `PROTOCOL_ERROR` where the padding is as long as what it pads.
     pub fn content(&self) -> Result<&[u8], Violation> {
-        let mut body = &self.payload[..];
+        let mut body = self.payload.as_slice();
         let mut pad = 0;
         if self.has(PADDED) {
             let (&length, rest) = body
@@ -188,17 +211,17 @@ impl Frame {
                 .get(5..)
                 .ok_or_else(|| Violation::frame_size("a HEADERS too short for its priority"))?;
         }
-        if pad > body.len() {
-            return Err(Violation::protocol("the padding is longer than the frame"));
-        }
-        Ok(&body[..body.len() - pad])
+        body.len()
+            .checked_sub(pad)
+            .and_then(|kept| body.get(..kept))
+            .ok_or_else(|| Violation::protocol("the padding is longer than the frame"))
     }
 
     /// A 32-bit field at `at` of the payload.
     #[must_use]
     pub fn word(&self, at: usize) -> Option<u32> {
-        let bytes = self.payload.get(at..at + 4)?;
-        Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        let bytes = self.payload.get(at..)?.first_chunk()?;
+        Some(u32::from_be_bytes(*bytes))
     }
 }
 
@@ -209,7 +232,7 @@ impl Frame {
 /// Where the connection broke.
 pub fn write(writer: &mut impl Write, frame: &Frame) -> Result<(), NetError> {
     writer
-        .write_all(&frame.encode())
+        .write_all(&frame.encode()?)
         .map_err(|failed| NetError::from_io("writing a frame", &failed))
 }
 
@@ -221,43 +244,20 @@ pub fn write(writer: &mut impl Write, frame: &Frame) -> Result<(), NetError> {
 /// Where the connection broke inside a frame, or the frame is larger than
 /// `max_size`: a `FRAME_SIZE_ERROR` the caller answers with a `GOAWAY`.
 pub fn read(reader: &mut impl Read, max_size: u32) -> Result<Option<Frame>, ReadFailure> {
-    let mut header = [0u8; HEADER_LEN];
-    let mut filled = 0;
-    while filled < HEADER_LEN {
-        match reader.read(&mut header[filled..]) {
-            Ok(0) if filled == 0 => return Ok(None),
-            Ok(0) => {
-                return Err(ReadFailure::Net(NetError::new(
-                    "the connection closed inside a frame header",
-                )));
-            }
-            Ok(read) => filled += read,
-            Err(failed) if failed.kind() == ErrorKind::Interrupted => {}
-            Err(failed) => {
-                return Err(ReadFailure::Net(NetError::from_io(
-                    "reading a frame",
-                    &failed,
-                )));
-            }
-        }
-    }
-    let length = u32::from_be_bytes([0, header[0], header[1], header[2]]);
+    let header = read::header::<HEADER_LEN>(reader, "a frame header").map_err(ReadFailure::Net)?;
+    let Some([high, middle, low, kind, flags, stream @ ..]) = header else {
+        return Ok(None);
+    };
+    let length = u32::from_be_bytes([0, high, middle, low]);
     if length > max_size {
         return Err(ReadFailure::Violation(Violation::frame_size(format!(
             "a frame of {length} octets, over the {max_size} this side allows"
         ))));
     }
-    let stream = u32::from_be_bytes([header[5], header[6], header[7], header[8]]) & MAX_STREAM_ID;
-    let mut payload = vec![0u8; length as usize];
-    reader.read_exact(&mut payload).map_err(|failed| {
-        ReadFailure::Net(NetError::from_io("reading a frame's payload", &failed))
-    })?;
-    Ok(Some(Frame::new(
-        Kind::of(header[3]),
-        header[4],
-        stream,
-        payload,
-    )))
+    let stream = u32::from_be_bytes(stream) & MAX_STREAM_ID;
+    let payload =
+        read::exact(reader, length as usize, "a frame's payload").map_err(ReadFailure::Net)?;
+    Ok(Some(Frame::new(Kind::of(kind), flags, stream, payload)))
 }
 
 /// Why a frame could not be read: the connection's failure, or the peer's
@@ -267,6 +267,18 @@ pub enum ReadFailure {
     Net(NetError),
     Violation(Violation),
 }
+
+/// The connection's failure or the peer's breach, as it says itself.
+impl fmt::Display for ReadFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Net(failure) => failure.fmt(formatter),
+            Self::Violation(violation) => violation.fmt(formatter),
+        }
+    }
+}
+
+impl Error for ReadFailure {}
 
 #[cfg(test)]
 mod tests {
@@ -278,32 +290,51 @@ mod tests {
         // RFC 9113 section 4.1: Length (24), Type (8), Flags (8), R (1),
         // Stream Identifier (31).
         let frame = Frame::new(Kind::Headers, END_HEADERS | END_STREAM, 3, b"abc".to_vec());
-        let wire = frame.encode();
+        let wire = frame.encode().expect("the frame should encode");
         assert_eq!(wire, [0, 0, 3, 1, 5, 0, 0, 0, 3, b'a', b'b', b'c']);
         let back = read(&mut &wire[..], DEFAULT_MAX_FRAME_SIZE)
-            .expect("read")
-            .expect("one");
+            .expect("the read should succeed")
+            .expect("the first should be there");
         assert_eq!(back, frame);
         // The reserved bit is ignored on receipt.
         let reserved = [0, 0, 0, 4, 0, 0x80, 0, 0, 0];
         let back = read(&mut &reserved[..], 16_384)
-            .expect("read")
-            .expect("one");
+            .expect("the read should succeed")
+            .expect("the first should be there");
         assert_eq!((back.kind, back.stream), (Kind::Settings, 0));
-        assert!(read(&mut &b""[..], 16_384).expect("clean").is_none());
+        assert_matches!(
+            read(&mut &b""[..], 16_384).expect("a clean close should read as nothing"),
+            None
+        );
         assert_matches!(read(&mut &wire[..4], 16_384), Err(ReadFailure::Net(_)));
     }
 
     #[test]
     fn a_frame_over_the_maximum_is_a_frame_size_error() {
-        let wire = Frame::new(Kind::Data, 0, 1, vec![0; 16_385]).encode();
-        match read(&mut &wire[..], DEFAULT_MAX_FRAME_SIZE) {
-            Err(ReadFailure::Violation(violation)) => {
-                assert_eq!(violation.code, ErrorCode::FrameSize);
-            }
-            other => panic!("{other:?}"),
-        }
-        assert!(read(&mut &wire[..], 16_385).is_ok());
+        let wire = Frame::new(Kind::Data, 0, 1, vec![0; 16_385])
+            .encode()
+            .expect("the frame should encode");
+        assert_matches!(
+            read(&mut &wire[..], DEFAULT_MAX_FRAME_SIZE),
+            Err(ReadFailure::Violation(violation)) if violation.code == ErrorCode::FrameSize
+        );
+        assert_matches!(read(&mut &wire[..], 16_385), Ok(_));
+    }
+
+    /// 2026-12-09: a payload past what a 24-bit length states went out with
+    /// the length's top octet dropped.
+    #[test]
+    fn a_payload_past_what_the_length_states_is_refused_and_nothing_written() {
+        let limit = MAX_FRAME_SIZE_LIMIT as usize;
+        let mut out = Vec::new();
+        Frame::new(Kind::Data, 0, 1, vec![0; limit])
+            .encode_into(&mut out)
+            .expect("the largest frame should encode");
+        assert_eq!(out.get(..3), Some(&[0xff, 0xff, 0xff][..]));
+        out.clear();
+        let over = Frame::new(Kind::Data, 0, 1, vec![0; limit + 1]);
+        assert_matches!(over.encode_into(&mut out), Err(_));
+        assert!(out.is_empty(), "nothing of it appended");
     }
 
     #[test]
@@ -319,24 +350,30 @@ mod tests {
     fn the_control_frames_have_the_layouts_of_section_6() {
         // RST_STREAM (6.4): Error Code (32).
         assert_eq!(
-            Frame::reset(5, ErrorCode::Cancel).encode(),
+            Frame::reset(5, ErrorCode::Cancel)
+                .encode()
+                .expect("the frame should encode"),
             [0, 0, 4, 3, 0, 0, 0, 0, 5, 0, 0, 0, 8]
         );
         // PING (6.7): Opaque Data (64), ACK 0x1.
         assert_eq!(
-            Frame::ping(*b"12345678", true).encode()[..9],
+            Frame::ping(*b"12345678", true)
+                .encode()
+                .expect("the frame should encode")[..9],
             [0, 0, 8, 6, 1, 0, 0, 0, 0]
         );
         // GOAWAY (6.8): R, Last-Stream-ID (31), Error Code (32), debug.
         let goaway = Frame::goaway(7, ErrorCode::Protocol, b"x");
         assert_eq!(
-            goaway.encode(),
+            goaway.encode().expect("the frame should encode"),
             [0, 0, 9, 7, 0, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 1, b'x']
         );
         assert_eq!((goaway.word(0), goaway.word(4)), (Some(7), Some(1)));
         // WINDOW_UPDATE (6.9): R, Window Size Increment (31).
         assert_eq!(
-            Frame::window_update(0, 1024).encode(),
+            Frame::window_update(0, 1024)
+                .encode()
+                .expect("the frame should encode"),
             [0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 0, 4, 0]
         );
     }
@@ -345,17 +382,28 @@ mod tests {
     fn padding_and_priority_are_taken_off_what_they_surround() {
         // DATA (6.1): Pad Length (8), Data, Padding.
         let data = Frame::new(Kind::Data, PADDED, 1, vec![2, b'h', b'i', 0, 0]);
-        assert_eq!(data.content().expect("content"), b"hi");
+        assert_eq!(data.content().expect("the content should be there"), b"hi");
         // HEADERS (6.2): Pad Length, E + Stream Dependency (32), Weight (8),
         // the block fragment, Padding.
         let payload = vec![1, 0x80, 0, 0, 3, 16, 0x82, 0];
         let headers = Frame::new(Kind::Headers, PADDED | PRIORITY, 5, payload);
-        assert_eq!(headers.content().expect("content"), [0x82]);
+        assert_eq!(
+            headers.content().expect("the content should be there"),
+            [0x82]
+        );
         let over = Frame::new(Kind::Data, PADDED, 1, vec![9, b'h']);
-        assert_eq!(over.content().expect_err("over").code, ErrorCode::Protocol);
+        assert_eq!(
+            over.content()
+                .expect_err("what is over the limit should be refused")
+                .code,
+            ErrorCode::Protocol
+        );
         let empty = Frame::new(Kind::Data, PADDED, 1, vec![]);
         assert_eq!(
-            empty.content().expect_err("none").code,
+            empty
+                .content()
+                .expect_err("a frame with nothing past its padding should be refused")
+                .code,
             ErrorCode::FrameSize
         );
     }

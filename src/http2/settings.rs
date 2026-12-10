@@ -102,16 +102,18 @@ impl Settings {
     /// server enabled, or a frame size out of range; a
     /// `FLOW_CONTROL_ERROR` for a window over 2^31 - 1.
     pub fn apply(&mut self, payload: &[u8], client: bool) -> Result<(), Violation> {
-        if !payload.len().is_multiple_of(6) {
+        let (parameters, []) = payload.as_chunks::<6>() else {
             return Err(Violation::frame_size(format!(
                 "a SETTINGS of {} octets is not whole parameters",
                 payload.len()
             )));
-        }
-        for pair in payload.as_chunks::<6>().0 {
-            let id = u16::from_be_bytes([pair[0], pair[1]]);
-            let value = u32::from_be_bytes([pair[2], pair[3], pair[4], pair[5]]);
-            self.set(id, value, client)?;
+        };
+        for &[high, low, value @ ..] in parameters {
+            self.set(
+                u16::from_be_bytes([high, low]),
+                u32::from_be_bytes(value),
+                client,
+            )?;
         }
         Ok(())
     }
@@ -166,7 +168,7 @@ mod tests {
             [0, 2, 0, 0, 0, 0, 0, 3, 0, 0, 0, 100, 0, 6, 0, 1, 0, 0]
         );
         let mut read = Settings::default();
-        read.apply(&ours, false).expect("applied");
+        read.apply(&ours, false).expect("the settings should apply");
         assert_eq!(read, Settings::ours());
         assert_eq!(Settings::default().encode(), [] as [u8; 0]);
     }
@@ -176,7 +178,7 @@ mod tests {
         let mut settings = Settings::default();
         settings
             .apply(&[0, 0x9, 0, 0, 0, 1], true)
-            .expect("ignored");
+            .expect("an unknown setting should be ignored");
         assert_eq!(settings, Settings::default());
         let refused = [
             (&[0, 2, 0, 0, 0, 2][..], ErrorCode::Protocol, false),
@@ -189,13 +191,13 @@ mod tests {
         for (payload, code, client) in refused {
             let failed = Settings::default()
                 .apply(payload, client)
-                .expect_err("refused");
+                .expect_err("the call should be refused");
             assert_eq!(failed.code, code, "{payload:?}");
         }
         let mut largest = Settings::default();
         largest
             .apply(&[0, 5, 0, 0xff, 0xff, 0xff], false)
-            .expect("2^24 - 1");
+            .expect("a frame size of 2^24 - 1 should be accepted");
         assert_eq!(largest.max_frame_size, MAX_FRAME_SIZE_LIMIT);
     }
 }

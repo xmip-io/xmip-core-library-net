@@ -32,7 +32,7 @@ pub mod holding;
 pub mod pinging;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU16, Ordering};
 
 /// The first port of the first block.
@@ -47,9 +47,29 @@ const BLOCKS: u32 = 120;
 /// The next port of this process's block, counted from its second.
 static NEXT: AtomicU16 = AtomicU16::new(0);
 
-/// The block this process holds: its first port, and the listener on it
-/// that holds the block until the process ends.
-static HELD: OnceLock<(u16, TcpListener)> = OnceLock::new();
+/// The block this process holds, taken at its first use: its first port —
+/// the process id's block, or the next after it that no other process
+/// holds — and the listener on it that holds the block until the process
+/// ends.
+#[expect(
+    clippy::expect_used,
+    reason = "test support alone: a test process with no block free fails its test"
+)]
+static HELD: LazyLock<(u16, TcpListener)> = LazyLock::new(|| {
+    let own = std::process::id() % BLOCKS;
+    (0..BLOCKS)
+        .map(|step| {
+            let block = u16::try_from(own.saturating_add(step) % BLOCKS)
+                .expect("a block's number should be under BLOCKS");
+            FIRST.saturating_add(block.saturating_mul(BLOCK))
+        })
+        .find_map(|first| {
+            TcpListener::bind((Ipv4Addr::LOCALHOST, first))
+                .ok()
+                .map(|holding| (first, holding))
+        })
+        .expect("a block should be free of every other test process")
+});
 
 /// An address on `127.0.0.1` no one holds.
 ///
@@ -67,39 +87,33 @@ pub fn unheld() -> SocketAddr {
 ///
 /// Where every port of this process's block is held, or every block is.
 #[must_use]
+#[expect(
+    clippy::expect_used,
+    reason = "test support alone: a block with no port free fails the test that asked"
+)]
 pub fn unheld_on(ip: IpAddr) -> SocketAddr {
     let first = block();
+    // Within the block: its first port, then at most `BLOCK - 1` past it.
     (1..BLOCK)
-        .map(|_| first + 1 + NEXT.fetch_add(1, Ordering::Relaxed) % (BLOCK - 1))
+        .map(|_| {
+            let past = NEXT.fetch_add(1, Ordering::Relaxed) % (BLOCK - 1);
+            first.saturating_add(1).saturating_add(past)
+        })
         .find_map(|port| TcpListener::bind((ip, port)).ok())
-        .expect("a port of this process's block no one holds")
+        .expect("a port of this process's block should be free")
         .local_addr()
-        .expect("its address")
+        .expect("a bound listener should have its address")
 }
 
-/// The first port of the block this process holds: the process id's, or
-/// the next after it that no other process holds.
+/// The first port of the block this process holds.
 fn block() -> u16 {
-    HELD.get_or_init(|| {
-        let own = std::process::id() % BLOCKS;
-        (0..BLOCKS)
-            .map(|step| {
-                let block = u16::try_from((own + step) % BLOCKS).expect("under BLOCKS");
-                FIRST + block * BLOCK
-            })
-            .find_map(|first| {
-                TcpListener::bind((Ipv4Addr::LOCALHOST, first))
-                    .ok()
-                    .map(|holding| (first, holding))
-            })
-            .expect("a block no other process holds")
-    })
-    .0
+    HELD.0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn no_two_calls_share_a_port_and_none_is_ephemeral() {
@@ -108,7 +122,7 @@ mod tests {
         assert_ne!(one, two);
         assert!(one.ip().is_loopback());
         assert!(one.port() >= FIRST && one.port() < 32_768, "{one}");
-        TcpListener::bind(one).expect("free to bind");
+        TcpListener::bind(one).expect("the address should be free to bind");
     }
 
     #[test]
@@ -119,8 +133,9 @@ mod tests {
             address.port() > first && address.port() < first + BLOCK,
             "{address}"
         );
-        assert!(
-            TcpListener::bind((Ipv4Addr::LOCALHOST, first)).is_err(),
+        assert_matches!(
+            TcpListener::bind((Ipv4Addr::LOCALHOST, first)),
+            Err(_),
             "another process finds the block held"
         );
     }

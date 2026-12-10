@@ -4,6 +4,7 @@
 //! side is done.
 
 use std::collections::BTreeSet;
+use std::fmt;
 use std::io::{Read, Write};
 
 use super::Now;
@@ -197,6 +198,10 @@ impl<S: Read + Write> Server<S> {
     /// client already gone is not a failure: every answer was written.
     pub fn close(mut self) {
         if !self.connection.going_away {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "a client already gone is not a failure: every answer was written"
+            )]
             let _ = self.go_away();
         }
         for _ in 0..DRAIN {
@@ -204,6 +209,15 @@ impl<S: Read + Write> Server<S> {
                 break;
             }
         }
+    }
+}
+
+impl<S: Read + Write> fmt::Debug for Server<S> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Server")
+            .field("answering", &self.answering)
+            .finish_non_exhaustive()
     }
 }
 
@@ -221,10 +235,10 @@ pub fn serve<S: Read + Write>(
     mut answer: impl FnMut(&Request) -> Response,
 ) -> Result<usize, NetError> {
     let mut server = Server::handshake(io, now)?;
-    let mut answered = 0;
+    let mut answered = 0usize;
     while let Some((stream, request)) = server.next_request()? {
         server.respond(stream, &answer(&request))?;
-        answered += 1;
+        answered = answered.saturating_add(1);
     }
     server.close();
     Ok(answered)

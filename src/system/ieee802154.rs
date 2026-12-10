@@ -11,7 +11,11 @@
 //! size held at compile time, and the interface's answer is read from its
 //! bytes. A frame from an extended address, which no Location here names,
 //! is passed over as nothing heard.
-#![allow(unsafe_code)]
+#![expect(
+    unsafe_code,
+    reason = "an 802.15.4 socket is made, asked, bound, written and read through Linux's C \
+              interface"
+)]
 
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -23,11 +27,7 @@ use crate::ieee802154::Address;
 const SHORT: libc::c_int = 2;
 
 /// `AF_IEEE802154`, as a socket address's family field holds it.
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "the family is 36"
-)]
+#[expect(clippy::cast_possible_truncation, reason = "the family is 36")]
 const FAMILY: libc::sa_family_t = libc::AF_IEEE802154 as libc::sa_family_t;
 
 /// `struct sockaddr_ieee802154`: the family, the two bytes the alignment of
@@ -47,26 +47,25 @@ struct SocketAddress {
 const _: () = assert!(size_of::<SocketAddress>() == 20);
 
 /// The length every call is handed: the whole structure.
-#[allow(clippy::cast_possible_truncation, reason = "twenty bytes")]
+#[expect(clippy::cast_possible_truncation, reason = "twenty bytes")]
 const LENGTH: libc::socklen_t = size_of::<SocketAddress>() as libc::socklen_t;
 
 impl SocketAddress {
     /// The short address `at`.
     fn of(at: Address) -> Self {
-        let mut address = [0; 8];
-        address[..2].copy_from_slice(&at.short.to_ne_bytes());
+        let [low, high] = at.short.to_ne_bytes();
         Self {
             family: FAMILY,
             mode: SHORT,
             pan: at.pan,
-            address,
+            address: [low, high, 0, 0, 0, 0, 0, 0],
         }
     }
 
     /// The short address it names; `None` for an extended one.
     fn short(&self) -> Option<u16> {
-        (self.family == FAMILY && self.mode == SHORT)
-            .then(|| u16::from_ne_bytes([self.address[0], self.address[1]]))
+        let [low, high, ..] = self.address;
+        (self.family == FAMILY && self.mode == SHORT).then(|| u16::from_ne_bytes([low, high]))
     }
 }
 
@@ -82,8 +81,20 @@ const _: () = assert!(size_of::<InterfaceRequest>() == size_of::<libc::ifreq>())
 const _: () = assert!(align_of::<InterfaceRequest>() >= align_of::<libc::ifreq>());
 
 /// `SIOCGIFADDR`, as `ioctl` takes a request on this C library.
-#[allow(clippy::cast_possible_truncation, reason = "0x8915")]
-#[allow(clippy::unnecessary_cast, reason = "a request is a c_int on musl")]
+#[cfg_attr(
+    target_env = "gnu",
+    expect(
+        trivial_numeric_casts,
+        reason = "a request is a c_ulong on glibc, as SIOCGIFADDR is; the cast is musl's"
+    )
+)]
+#[cfg_attr(
+    target_env = "musl",
+    expect(
+        clippy::cast_possible_truncation,
+        reason = "a request is a c_int on musl, and 0x8915 fits it"
+    )
+)]
 const SIOCGIFADDR: libc::Ioctl = libc::SIOCGIFADDR as libc::Ioctl;
 
 /// A datagram socket bound to where `interface` is on the air, and that.
@@ -116,7 +127,9 @@ pub(crate) fn opened(interface: &str) -> io::Result<(OwnedFd, Address)> {
         name: [0; libc::IFNAMSIZ],
         answer: [0; size_of::<libc::ifreq>() - libc::IFNAMSIZ],
     };
-    request.name[..name.len()].copy_from_slice(name);
+    for (slot, byte) in request.name.iter_mut().zip(name) {
+        *slot = *byte;
+    }
     // SAFETY: SIOCGIFADDR reads one `struct ifreq` and writes it back;
     // `request` is one, as large and as aligned, its name ending in a zero,
     // writable, and outliving the call, which keeps no pointer to it.
@@ -140,16 +153,20 @@ pub(crate) fn opened(interface: &str) -> io::Result<(OwnedFd, Address)> {
 /// read from its bytes as `struct sockaddr_ieee802154` lays them out; the
 /// kernel writes the first twelve.
 fn answered(answer: &[u8]) -> Option<Address> {
-    let at = |range: std::ops::Range<usize>| answer.get(range);
-    let family = u16::from_ne_bytes(at(0..2)?.try_into().ok()?);
-    let mode = libc::c_int::from_ne_bytes(at(4..8)?.try_into().ok()?);
+    let family = u16::from_ne_bytes(bytes_at(answer, 0)?);
+    let mode = libc::c_int::from_ne_bytes(bytes_at(answer, 4)?);
     if family != FAMILY || mode != SHORT {
         return None;
     }
     Some(Address {
-        pan: u16::from_ne_bytes(at(8..10)?.try_into().ok()?),
-        short: u16::from_ne_bytes(at(10..12)?.try_into().ok()?),
+        pan: u16::from_ne_bytes(bytes_at(answer, 8)?),
+        short: u16::from_ne_bytes(bytes_at(answer, 10)?),
     })
+}
+
+/// The `N` bytes of `answer` from `at`; `None` where it ends first.
+fn bytes_at<const N: usize>(answer: &[u8], at: usize) -> Option<[u8; N]> {
+    answer.get(at..)?.first_chunk().copied()
 }
 
 /// `payload`, one frame's, sent from `socket` to `to`.
@@ -285,7 +302,7 @@ mod tests {
                 println!("802.15.4 sockets: SKIPPED: the kernel makes none here");
                 return;
             }
-            made => made.expect("a datagram socket asks for no capability"),
+            made => made.expect("a datagram socket should ask for no capability"),
         }
         match made(libc::SOCK_RAW) {
             Ok(()) => println!("a raw socket: SKIPPED: this test holds CAP_NET_RAW"),

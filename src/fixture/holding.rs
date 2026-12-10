@@ -6,9 +6,9 @@
 //! closed a connection ([`closed`]). Written once for the operate plane's,
 //! Xmip Storage's and the sync plane's tests (2026-12-02).
 
-use std::io::{ErrorKind, Read, Write};
+use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
-use std::thread::JoinHandle;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 /// How often a dribbling peer sends its next byte: each read a listener
@@ -22,9 +22,14 @@ const DRIBBLE: Duration = Duration::from_millis(20);
 ///
 /// Where it does not connect within `patience`: a test's peer, failing it.
 #[must_use]
+#[expect(
+    clippy::expect_used,
+    reason = "test support alone: a peer that cannot connect fails the test that made it"
+)]
 pub fn silent(at: SocketAddr, patience: Duration) -> TcpStream {
-    let tcp = crate::connect(at, Some(patience)).expect("connected");
-    tcp.set_read_timeout(Some(patience)).expect("bounded");
+    let tcp = crate::connect(at, Some(patience)).expect("the listener should take a connection");
+    tcp.set_read_timeout(Some(patience))
+        .expect("a connected socket should take a read timeout");
     tcp
 }
 
@@ -36,12 +41,13 @@ pub fn closed(tcp: &mut TcpStream) -> bool {
     match tcp.read(&mut byte) {
         Ok(0) => true,
         Ok(_) => false,
-        Err(error) => !matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+        Err(error) => !crate::timed_out(&error),
     }
 }
 
 /// A connection sending a TLS record of a `ClientHello` 512 bytes long, a
 /// byte each 20 ms, and the thread sending it.
+#[derive(Debug)]
 pub struct Dribbling {
     /// The connection, read by the test to see the listener close it.
     pub tcp: TcpStream,
@@ -57,16 +63,23 @@ impl Dribbling {
     /// Where it does not connect within `patience`, or its socket cannot be
     /// shared with its sending thread.
     #[must_use]
+    #[expect(
+        clippy::expect_used,
+        reason = "test support alone: a peer whose socket cannot be shared fails the test that \
+                  made it"
+    )]
     pub fn to(at: SocketAddr, patience: Duration) -> Self {
         let tcp = silent(at, patience);
-        let mut writing = tcp.try_clone().expect("a writer");
-        let sending = std::thread::spawn(move || {
+        let mut writing = tcp
+            .try_clone()
+            .expect("a connected socket should be shared with its sending thread");
+        let sending = thread::spawn(move || {
             let record = [0x16_u8, 0x03, 0x01, 0x02, 0x00, 0x01];
             for byte in record.into_iter().chain(std::iter::repeat(0)).take(517) {
                 if writing.write_all(&[byte]).is_err() {
                     return;
                 }
-                std::thread::sleep(DRIBBLE);
+                thread::sleep(DRIBBLE);
             }
         });
         Self {
@@ -74,14 +87,33 @@ impl Dribbling {
             sending: Some(sending),
         }
     }
+
+    /// Hung up, so its thread ends at its next byte, and that thread
+    /// joined.
+    ///
+    /// # Errors
+    ///
+    /// Where the sending thread panicked, as [`JoinHandle::join`].
+    pub fn stop(mut self) -> thread::Result<()> {
+        self.hang_up();
+        self.sending.take().map_or(Ok(()), JoinHandle::join)
+    }
+
+    /// The connection shut both ways: the sending thread's next byte fails,
+    /// and it ends.
+    fn hang_up(&self) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "a connection the listener closed first is hung up already"
+        )]
+        let _ = self.tcp.shutdown(Shutdown::Both);
+    }
 }
 
 impl Drop for Dribbling {
-    /// Hung up, so its thread ends at its next byte, and joined.
+    /// Hung up, so its thread ends at its next byte. Never waited for: a
+    /// drop does not block, and [`Dribbling::stop`] waits.
     fn drop(&mut self) {
-        let _ = self.tcp.shutdown(Shutdown::Both);
-        if let Some(sending) = self.sending.take() {
-            let _ = sending.join();
-        }
+        self.hang_up();
     }
 }

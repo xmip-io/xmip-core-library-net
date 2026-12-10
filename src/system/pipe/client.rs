@@ -1,6 +1,9 @@
 //! The client end of a named pipe: opened so the server may identify the
 //! caller and never act as it, and the wait for an instance to be free.
-#![allow(unsafe_code)]
+#![expect(
+    unsafe_code,
+    reason = "a pipe's client end is opened and waited for through Windows' C interface"
+)]
 
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::time::Duration;

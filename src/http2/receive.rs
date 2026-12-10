@@ -118,7 +118,7 @@ impl<S: Read + Write> Connection<S> {
         let length = frame.payload.len();
         self.receive.take(length)?;
         match self.keep(frame) {
-            Ok(held) => self.taken(length - held).map_err(lost),
+            Ok(held) => self.taken(length.saturating_sub(held)).map_err(lost),
             Err(Breach::Stream(id, violation)) => {
                 self.taken(length).map_err(lost)?;
                 Err(Breach::Stream(id, violation))
@@ -150,7 +150,7 @@ impl<S: Read + Write> Connection<S> {
             .take(length)
             .map_err(|v| Breach::Stream(id, v))?;
         let content = frame.content()?;
-        if stream.body.len() + content.len() > MAX_BODY {
+        if stream.body.len().saturating_add(content.len()) > MAX_BODY {
             let over = Violation::new(ErrorCode::Cancel, "a body over the most Xmip reads");
             return Err(Breach::Stream(id, over));
         }
@@ -280,7 +280,7 @@ impl<S: Read + Write> Connection<S> {
         }
         let before = self.remote.initial_window_size;
         self.remote.apply(&frame.payload, self.client)?;
-        let delta = i64::from(self.remote.initial_window_size) - i64::from(before);
+        let delta = i64::from(self.remote.initial_window_size).saturating_sub(i64::from(before));
         for stream in self.streams.values_mut() {
             stream.send.shift(delta)?;
         }
@@ -292,11 +292,13 @@ impl<S: Read + Write> Connection<S> {
     }
 
     fn ping_frame(&mut self, frame: &Frame) -> Result<(), Breach> {
-        let opaque: [u8; 8] = frame
+        let Some(&opaque) = frame
             .payload
-            .as_slice()
-            .try_into()
-            .map_err(|_| Violation::frame_size("a PING that is not 8 octets"))?;
+            .first_chunk::<8>()
+            .filter(|_| frame.payload.len() == 8)
+        else {
+            return Err(Violation::frame_size("a PING that is not 8 octets").into());
+        };
         if frame.has(ACK) {
             // Only the answer to a PING this side sent is waited for; an
             // acknowledgement of anything else is let go.
@@ -316,8 +318,9 @@ impl<S: Read + Write> Connection<S> {
         let code = ErrorCode::of(code);
         self.goaway = Some((last, code));
         let client = self.client;
-        for (id, stream) in self.streams.range_mut(last + 1..) {
-            if (id % 2 == 1) == client && stream.reset.is_none() {
+        for (id, stream) in self.streams.range_mut(last.saturating_add(1)..) {
+            // A stream this side opened: odd for a client, even for a server.
+            if id.is_multiple_of(2) != client && stream.reset.is_none() {
                 stream.reset = Some(ErrorCode::RefusedStream);
             }
         }

@@ -130,6 +130,7 @@ impl Tally {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn a_span_allows_its_count_refuses_one_more_and_the_next_span_starts_over() {
@@ -141,30 +142,32 @@ mod tests {
         let start = 7_000;
         let mut tally = Tally::new(start);
         for _ in 0..3 {
-            tally.count(Count::Control, start, &limits).expect("within");
+            tally
+                .count(Count::Control, start, &limits)
+                .expect("the count should stay within the limit");
         }
         tally
             .count(Count::Empty, start, &limits)
-            .expect("its own count");
+            .expect("its own count should be read");
         let calm = tally
             .count(Count::Control, start, &limits)
-            .expect_err("one over");
+            .expect_err("one over the limit should be refused");
         assert_eq!(calm.code, ErrorCode::EnhanceYourCalm);
-        let span = i128::try_from(limits.span.as_nanos()).expect("a second");
-        assert!(
-            tally
-                .count(Count::Control, start + span - 1, &limits)
-                .is_err(),
+        let span =
+            i128::try_from(limits.span.as_nanos()).expect("a span of a second should fit an i128");
+        assert_matches!(
+            tally.count(Count::Control, start + span - 1, &limits),
+            Err(_),
             "a nanosecond short of the span counts on"
         );
         let next = start + span;
         tally
             .count(Count::Control, next, &limits)
-            .expect("a new span");
+            .expect("a new span should begin");
         tally
             .count(Count::Empty, next, &limits)
-            .expect("a new span");
-        assert!(tally.count(Count::Empty, next, &limits).is_err());
+            .expect("a new span should begin");
+        assert_matches!(tally.count(Count::Empty, next, &limits), Err(_));
     }
 
     #[test]

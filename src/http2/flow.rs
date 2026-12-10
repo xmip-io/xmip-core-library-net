@@ -23,8 +23,15 @@ impl<S: Read + Write> Connection<S> {
     ///
     /// Where the connection broke.
     pub(super) fn taken(&mut self, octets: usize) -> Result<(), NetError> {
-        let octets = u32::try_from(octets).unwrap_or(u32::MAX);
-        self.credit = self.credit.saturating_add(octets);
+        let Some(credit) = u32::try_from(octets)
+            .ok()
+            .and_then(|octets| self.credit.checked_add(octets))
+        else {
+            return Err(NetError::new(format!(
+                "{octets} octets taken, past what a WINDOW_UPDATE gives back"
+            )));
+        };
+        self.credit = credit;
         let half = (self.limits.window() / 2).max(1);
         if self.credit < half {
             return Ok(());
@@ -49,7 +56,7 @@ impl<S: Read + Write> Connection<S> {
         if available >= full / 2 || stream.body.len() >= MAX_BODY {
             return Ok(());
         }
-        let increment = full - available;
+        let increment = full.saturating_sub(available);
         stream.receive.grant(increment)?;
         self.emit(&Frame::window_update(id, increment))
     }

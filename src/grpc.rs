@@ -61,9 +61,12 @@ pub fn code(name: &str) -> u8 {
 ///
 /// A message over four gigabytes, which no frame holds.
 pub fn frame(message: &[u8]) -> Result<Vec<u8>, NetError> {
-    let length = u32::try_from(message.len())
-        .map_err(|_| NetError::new("a message over 4 GiB does not fit a gRPC frame"))?;
-    let mut out = Vec::with_capacity(5 + message.len());
+    let Ok(length) = u32::try_from(message.len()) else {
+        return Err(NetError::new(
+            "a message over 4 GiB does not fit a gRPC frame",
+        ));
+    };
+    let mut out = Vec::with_capacity(message.len().saturating_add(5));
     out.push(0);
     out.extend_from_slice(&length.to_be_bytes());
     out.extend_from_slice(message);
@@ -77,13 +80,13 @@ pub fn frame(message: &[u8]) -> Result<Vec<u8>, NetError> {
 ///
 /// A body shorter than a frame's prefix, or than the length it claims.
 pub fn unframe(body: &[u8]) -> Result<(&[u8], bool), NetError> {
-    let Some((prefix, rest)) = body.split_first_chunk::<5>() else {
+    let Some((&[flag, length @ ..], rest)) = body.split_first_chunk::<5>() else {
         return Err(NetError::new(
             "the body is shorter than a gRPC frame prefix",
         ));
     };
-    let compressed = prefix[0] != 0;
-    let length = u32::from_be_bytes([prefix[1], prefix[2], prefix[3], prefix[4]]) as usize;
+    let compressed = flag != 0;
+    let length = u32::from_be_bytes(length) as usize;
     rest.get(..length)
         .map(|message| (message, compressed))
         .ok_or_else(|| {
@@ -96,18 +99,22 @@ pub fn unframe(body: &[u8]) -> Result<(&[u8], bool), NetError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn a_message_round_trips_through_its_frame() {
-        let framed = frame(b"{}").expect("framed");
+        let framed = frame(b"{}").expect("the message should be framed");
         assert_eq!(framed, b"\0\0\0\0\x02{}");
-        assert_eq!(unframe(&framed).expect("read"), (&b"{}"[..], false));
+        assert_eq!(
+            unframe(&framed).expect("the read should succeed"),
+            (&b"{}"[..], false)
+        );
     }
 
     #[test]
     fn a_short_body_is_refused_in_words() {
-        assert!(unframe(b"\0\0").is_err());
-        assert!(unframe(b"\0\0\0\0\x09{}").is_err());
+        assert_matches!(unframe(b"\0\0"), Err(_));
+        assert_matches!(unframe(b"\0\0\0\0\x09{}"), Err(_));
     }
 
     #[test]

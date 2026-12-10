@@ -18,11 +18,16 @@ use crate::NetError;
 /// `bytes` as colon-separated lowercase hex pairs.
 #[must_use]
 pub fn notation(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .map(|byte| codec::hex::encode(&[*byte]))
-        .collect::<Vec<_>>()
-        .join(":")
+    let mut text = String::with_capacity(bytes.len().saturating_mul(3));
+    for byte in bytes {
+        if !text.is_empty() {
+            text.push(':');
+        }
+        for digit in [byte / 16, byte % 16] {
+            text.extend(char::from_digit(u32::from(digit), 16));
+        }
+    }
+    text
 }
 
 /// The octets `text` names: colon-, hyphen- or dot-separated, or the digits
@@ -47,12 +52,17 @@ pub fn parse(text: &str) -> Result<Vec<u8>, NetError> {
         return Err(refused());
     }
 
-    let mut octets = Vec::with_capacity(groups.len() * width / 2);
+    let mut octets = Vec::with_capacity(groups.len().saturating_mul(width) / 2);
     for group in groups {
         if group.len() != width {
             return Err(refused());
         }
-        octets.extend(codec::hex::decode(group).map_err(|_| refused())?);
+        #[expect(
+            clippy::map_err_ignore,
+            reason = "the codec says a group is not hex; the refusal names the whole address"
+        )]
+        let group = codec::hex::decode(group).map_err(|_| refused())?;
+        octets.extend(group);
     }
 
     Ok(octets)
@@ -61,6 +71,7 @@ pub fn parse(text: &str) -> Result<Vec<u8>, NetError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     const ADDRESS: [u8; 6] = [0x00, 0x1b, 0x44, 0x11, 0x3a, 0xb7];
 
@@ -73,11 +84,14 @@ mod tests {
             "001B44113AB7",
             " 00:1B:44:11:3a:b7 ",
         ] {
-            assert_eq!(parse(spelling).expect(spelling), ADDRESS, "{spelling}");
+            assert_eq!(parse(spelling), Ok(ADDRESS.to_vec()), "{spelling}");
         }
 
         assert_eq!(notation(&ADDRESS), "00:1b:44:11:3a:b7");
-        assert_eq!(parse("aa-bb").expect("two octets"), vec![0xaa, 0xbb]);
+        assert_eq!(
+            parse("aa-bb").expect("two octets should parse"),
+            vec![0xaa, 0xbb]
+        );
         assert_eq!(notation(&[]), "");
     }
 
@@ -92,7 +106,7 @@ mod tests {
             "001b.4411.3ab",
             "00:1b::11:3a:b7",
         ] {
-            assert!(parse(broken).is_err(), "{broken:?}");
+            assert_matches!(parse(broken), Err(_), "{broken:?}");
         }
     }
 }

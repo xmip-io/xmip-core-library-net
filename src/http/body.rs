@@ -134,10 +134,12 @@ fn unchunk(reader: &mut impl BufRead) -> Result<(Vec<u8>, Vec<String>), NetError
             return Ok((whole, read_head(reader)?));
         }
 
-        within(whole.len().saturating_add(size))?;
         let start = whole.len();
-        whole.resize(start + size, 0);
-        reader.read_exact(&mut whole[start..]).map_err(read)?;
+        let end = start.saturating_add(size);
+        within(end)?;
+        whole.resize(end, 0);
+        let unread = whole.get_mut(start..).unwrap_or_default();
+        reader.read_exact(unread).map_err(read)?;
         let mut end = [0u8; 2];
         reader.read_exact(&mut end).map_err(read)?;
         if &end != b"\r\n" {
@@ -155,6 +157,7 @@ fn within(length: usize) -> Result<(), NetError> {
 #[cfg(test)]
 mod tests {
     use crate::http::{read_request, read_response};
+    use std::assert_matches;
 
     /// Heads two readers can frame apart: an intermediary reading one way
     /// and this reader another would leave a request smuggled into the
@@ -177,10 +180,14 @@ mod tests {
         let body = "3\r\nabc\r\n0\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: x\r\n\r\n";
         for fields in APART {
             let request = format!("POST / HTTP/1.1\r\n{fields}\r\n{body}");
-            let refused = read_request(&mut request.as_bytes()).expect_err(fields);
+            let Err(refused) = read_request(&mut request.as_bytes()) else {
+                panic!("a request with {fields:?} should be refused");
+            };
             assert_eq!(refused.io, None, "the peer's failure: {fields:?}");
             let answer = format!("HTTP/1.1 200 OK\r\n{fields}\r\n{body}");
-            let refused = read_response(&mut answer.as_bytes()).expect_err(fields);
+            let Err(refused) = read_response(&mut answer.as_bytes()) else {
+                panic!("an answer with {fields:?} should be refused");
+            };
             assert_eq!(refused.io, None, "the peer's failure: {fields:?}");
         }
     }
@@ -192,8 +199,8 @@ mod tests {
             "Content-Length: 3, 3\r\n",
         ] {
             let request = format!("POST / HTTP/1.1\r\n{fields}\r\nabcGET");
-            let read = read_request(&mut request.as_bytes()).expect(fields);
-            assert_eq!(read.expect("one").body, b"abc", "{fields:?}");
+            let read = read_request(&mut request.as_bytes());
+            assert_matches!(read, Ok(Some(ref first)) if first.body == b"abc", "{fields:?}");
         }
     }
 
@@ -212,16 +219,19 @@ mod tests {
             " 3\r\nabc\r\n",
         ] {
             let request = format!("{head}{chunk}{tail}");
-            let refused = read_request(&mut request.as_bytes()).expect_err(chunk);
+            let Err(refused) = read_request(&mut request.as_bytes()) else {
+                panic!("a chunk {chunk:?} should be refused");
+            };
             assert_eq!(refused.io, None, "the peer's failure: {chunk:?}");
         }
         let last = format!("{head}3;name=\"a;b\"\r\nabc\r\n0;end\r\n\r\n");
-        let read = read_request(&mut last.as_bytes()).expect("read");
-        assert_eq!(read.expect("one").body, b"abc", "extensions passed over");
-        let bare = format!("{head}3\r\nabc\r\n0\n\r\n");
-        assert!(
-            read_request(&mut bare.as_bytes()).is_err(),
-            "the last chunk"
+        let read = read_request(&mut last.as_bytes()).expect("the read should succeed");
+        assert_eq!(
+            read.expect("the first should be there").body,
+            b"abc",
+            "extensions passed over"
         );
+        let bare = format!("{head}3\r\nabc\r\n0\n\r\n");
+        assert_matches!(read_request(&mut bare.as_bytes()), Err(_), "the last chunk");
     }
 }

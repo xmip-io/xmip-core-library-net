@@ -2,7 +2,7 @@
 //! end-of-string symbol at 256, the code aligned to its least significant
 //! bit and its length in bits. Taken from the RFC's table as it is printed.
 
-#![allow(
+#![expect(
     clippy::unreadable_literal,
     reason = "the codes read as the RFC's hex column prints them"
 )]

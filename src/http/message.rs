@@ -97,6 +97,7 @@ mod tests {
     use crate::http::{
         Request, Response, read_request, read_response, write_request, write_response,
     };
+    use std::assert_matches;
 
     #[test]
     fn the_writer_alone_writes_the_framing() {
@@ -108,12 +109,14 @@ mod tests {
             .header("Transfer-Encoding", "chunked")
             .body(b"abc");
         let mut written = Vec::new();
-        write_request(&mut written, &request).expect("written");
+        write_request(&mut written, &request).expect("the write should succeed");
         let text = String::from_utf8_lossy(&written);
         assert_eq!(text.matches("ength:").count(), 1, "{text}");
         assert!(text.contains("Content-Length: 3\r\n"), "{text}");
         assert!(!text.contains("ncoding"), "{text}");
-        let read = read_request(&mut &written[..]).expect("read").expect("one");
+        let read = read_request(&mut &written[..])
+            .expect("the read should succeed")
+            .expect("the first should be there");
         assert_eq!(read.body, b"abc");
 
         let answer = Response::new(200)
@@ -122,11 +125,11 @@ mod tests {
             .trailer("Transfer-Encoding", "gzip")
             .trailer("grpc-status", "0");
         let mut written = Vec::new();
-        write_response(&mut written, &answer).expect("written");
+        write_response(&mut written, &answer).expect("the write should succeed");
         let text = String::from_utf8_lossy(&written);
         assert!(!text.contains("Content-Length"), "{text}");
         assert_eq!(text.matches("Transfer-Encoding:").count(), 1, "{text}");
-        let back = read_response(&mut &written[..]).expect("read");
+        let back = read_response(&mut &written[..]).expect("the read should succeed");
         assert_eq!(back.body, b"abc");
         assert_eq!(
             back.trailers,
@@ -135,7 +138,7 @@ mod tests {
 
         let mut written = Vec::new();
         let unchanged = Response::new(304).header("Content-Length", "7");
-        write_response(&mut written, &unchanged).expect("written");
+        write_response(&mut written, &unchanged).expect("the write should succeed");
         assert!(!String::from_utf8_lossy(&written).contains("Length"));
     }
 
@@ -148,17 +151,21 @@ mod tests {
         for value in [smuggled, "a\nb", "a\0b"] {
             let request = Request::new("POST", "/").header("X-Said", value).body(b"x");
             let mut written = Vec::new();
-            let refused = write_request(&mut written, &request).expect_err(value);
+            let Err(refused) = write_request(&mut written, &request) else {
+                panic!("a header {value:?} should be refused");
+            };
             assert!(refused.message.contains("X-Said"), "{refused}");
             assert!(written.is_empty(), "{value:?}");
             let answer = Response::new(200).body(b"x").trailer("grpc-message", value);
-            let refused = write_response(&mut written, &answer).expect_err(value);
+            let Err(refused) = write_response(&mut written, &answer) else {
+                panic!("a trailer {value:?} should be refused");
+            };
             assert!(refused.message.contains("grpc-message"), "{refused}");
             assert!(written.is_empty(), "{value:?}");
         }
         let target = Request::new("GET", "/a HTTP/1.1\r\nHost: b\r\n\r\nGET /c");
         let mut written = Vec::new();
-        assert!(write_request(&mut written, &target).is_err());
+        assert_matches!(write_request(&mut written, &target), Err(_));
         assert!(written.is_empty(), "the request line too");
     }
 }

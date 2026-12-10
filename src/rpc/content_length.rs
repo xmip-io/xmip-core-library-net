@@ -38,8 +38,15 @@ pub fn read(reader: &mut impl BufRead) -> Result<Option<Value>, NetError> {
         }
 
         if let Some(value) = header.strip_prefix("Content-Length:") {
-            let parsed = value.trim().parse::<usize>();
-            length = Some(parsed.map_err(|_| NetError::new("Content-Length is not a number"))?);
+            #[expect(
+                clippy::map_err_ignore,
+                reason = "a ParseIntError says only how the digits are wrong; the refusal says they are"
+            )]
+            let parsed = value
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| NetError::new("Content-Length is not a number"))?;
+            length = Some(parsed);
         }
     }
 
@@ -73,34 +80,47 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn a_message_written_is_the_message_read_then_the_end() {
         let message = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}});
         let mut wire = Vec::new();
 
-        write(&mut wire, &message).expect("writes");
+        write(&mut wire, &message).expect("the write should succeed");
 
         assert!(wire.starts_with(b"Content-Length: "));
 
         let mut reader = Cursor::new(wire);
-        let read_back = read(&mut reader).expect("reads").expect("a message");
+        let read_back = read(&mut reader)
+            .expect("the read should succeed")
+            .expect("a message should be there");
 
         assert_eq!(read_back, message);
-        assert!(read(&mut reader).expect("reads").is_none(), "then the end");
+        assert_matches!(
+            read(&mut reader).expect("the read should succeed"),
+            None,
+            "then the end"
+        );
     }
 
     #[test]
     fn two_messages_back_to_back_are_read_in_order() {
         let mut wire = Vec::new();
 
-        write(&mut wire, &json!({"id": 1})).expect("writes");
-        write(&mut wire, &json!({"id": 2})).expect("writes");
+        write(&mut wire, &json!({"id": 1})).expect("the write should succeed");
+        write(&mut wire, &json!({"id": 2})).expect("the write should succeed");
 
         let mut reader = Cursor::new(wire);
 
-        assert_eq!(read(&mut reader).expect("reads"), Some(json!({"id": 1})));
-        assert_eq!(read(&mut reader).expect("reads"), Some(json!({"id": 2})));
+        assert_eq!(
+            read(&mut reader).expect("the read should succeed"),
+            Some(json!({"id": 1}))
+        );
+        assert_eq!(
+            read(&mut reader).expect("the read should succeed"),
+            Some(json!({"id": 2}))
+        );
     }
 
     #[test]
@@ -113,14 +133,17 @@ mod tests {
         );
         let mut reader = Cursor::new(text.into_bytes());
 
-        assert_eq!(read(&mut reader).expect("reads"), Some(json!({"id": 3})));
+        assert_eq!(
+            read(&mut reader).expect("the read should succeed"),
+            Some(json!({"id": 3}))
+        );
     }
 
     #[test]
     fn a_header_block_without_a_length_is_refused() {
         let mut reader = Cursor::new(b"Content-Type: text\r\n\r\n{}".to_vec());
 
-        assert!(read(&mut reader).is_err());
+        assert_matches!(read(&mut reader), Err(_));
     }
 
     #[test]
@@ -129,10 +152,10 @@ mod tests {
         let claim = format!("Content-Length: {}\r\n\r\n{{}}", MAX_BODY + 1);
         let mut over = Cursor::new(claim.into_bytes());
 
-        assert!(read(&mut short).is_err());
+        assert_matches!(read(&mut short), Err(_));
         assert!(
             read(&mut over)
-                .expect_err("over the ceiling")
+                .expect_err("what is over the ceiling should be refused")
                 .message
                 .contains(CARRIER)
         );

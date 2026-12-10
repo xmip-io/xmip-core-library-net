@@ -23,10 +23,10 @@
 
 use std::io;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::{PoisonError, RwLock};
+use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
-use crate::NetError;
+use crate::{NetError, ReadWriteLocked};
 
 /// How a connect sends its SYN again where the peer does not answer it:
 /// after `first`, then after twice the wait before each time, at most
@@ -74,17 +74,13 @@ static RETRANSMITTING: RwLock<Retransmission> = RwLock::new(RETRANSMISSION);
 /// `retransmission`: the node's `[tuning]`, which the runtime lends the
 /// process as it starts the node, as it lends its Parties.
 pub fn retransmit_by(retransmission: Retransmission) {
-    *RETRANSMITTING
-        .write()
-        .unwrap_or_else(PoisonError::into_inner) = retransmission;
+    *RETRANSMITTING.write_locked() = retransmission;
 }
 
 /// What every connect this process makes retransmits by.
 #[must_use]
 pub fn retransmission() -> Retransmission {
-    *RETRANSMITTING
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
+    *RETRANSMITTING.read_locked()
 }
 
 /// A connection to the first of the addresses `target` resolves to that
@@ -118,7 +114,8 @@ fn connect_by(
         .to_socket_addrs()
         .map_err(|failed| NetError::from_io("resolving the peer", &failed))?
         .collect();
-    let deadline = timeout.map(|within| Instant::now() + within);
+    // A time past what the clock counts to is no deadline.
+    let deadline = timeout.and_then(|within| Instant::now().checked_add(within));
     let mut last = None;
     for address in &addresses {
         let Some(attempt) = attempt(address, deadline, retransmission) else {
@@ -153,89 +150,106 @@ fn left(deadline: Instant) -> Option<Duration> {
         .filter(|left| !left.is_zero())
 }
 
-/// `address` tried, the system sending its SYN again itself: `None` where
-/// the deadline passed before it was.
-#[cfg(not(windows))]
-fn attempt(
-    address: &SocketAddr,
-    deadline: Option<Instant>,
-    _retransmission: Retransmission,
-) -> Option<io::Result<TcpStream>> {
-    match deadline {
-        // bounded: the None arm: unbounded only when the caller asks for it
-        None => Some(TcpStream::connect(address)),
-        Some(deadline) => left(deadline).map(|left| TcpStream::connect_timeout(address, left)),
-    }
-}
-
-/// `address` tried, a SYN sent again after each wait nobody answered while
-/// the deadline has not passed, each one a socket of its own, given up at
-/// the deadline: `None` where the deadline passed before the first.
-#[cfg(windows)]
-fn attempt(
-    address: &SocketAddr,
-    deadline: Option<Instant>,
-    retransmission: Retransmission,
-) -> Option<io::Result<TcpStream>> {
-    let mut tried = None;
-    for wait in retransmission.waits() {
-        let within = match deadline {
-            None => None,
-            Some(deadline) => match left(deadline) {
-                Some(left) => Some(left),
-                None => break,
-            },
-        };
-        let attempt = crate::system::connect::attempt(address, wait, within);
-        let unanswered =
-            matches!(&attempt, Err(failed) if failed.kind() == io::ErrorKind::TimedOut);
-        tried = Some(attempt);
-        if !unanswered {
-            break;
+cfg_select! {
+    windows => {
+        /// `address` tried, a SYN sent again after each wait nobody answered
+        /// while the deadline has not passed, each one a socket of its own,
+        /// given up at the deadline: `None` where the deadline passed before
+        /// the first.
+        fn attempt(
+            address: &SocketAddr,
+            deadline: Option<Instant>,
+            retransmission: Retransmission,
+        ) -> Option<io::Result<TcpStream>> {
+            let mut tried = None;
+            for wait in retransmission.waits() {
+                let within = match deadline {
+                    None => None,
+                    Some(deadline) => match left(deadline) {
+                        Some(left) => Some(left),
+                        None => break,
+                    },
+                };
+                let attempt = crate::system::connect::attempt(address, wait, within);
+                let unanswered =
+                    matches!(&attempt, Err(failed) if failed.kind() == io::ErrorKind::TimedOut);
+                tried = Some(attempt);
+                if !unanswered {
+                    break;
+                }
+            }
+            tried
         }
     }
-    tried
+    _ => {
+        /// `address` tried, the system sending its SYN again itself: `None`
+        /// where the deadline passed before it was.
+        fn attempt(
+            address: &SocketAddr,
+            deadline: Option<Instant>,
+            _retransmission: Retransmission,
+        ) -> Option<io::Result<TcpStream>> {
+            match deadline {
+                // bounded: the None arm: unbounded only when the caller asks for it
+                None => Some(TcpStream::connect(address)),
+                Some(deadline) => {
+                    left(deadline).map(|left| TcpStream::connect_timeout(address, left))
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
     use std::net::TcpListener;
 
     #[test]
     fn every_address_is_tried_and_the_one_that_answers_is_connected() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let open = listener.local_addr().expect("address");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("the bind should succeed");
+        let open = listener
+            .local_addr()
+            .expect("the listener should have an address");
         let refusing = crate::fixture::unheld();
 
-        let stream = connect(&[refusing, open][..], Some(Duration::from_secs(10))).expect("second");
+        let stream = connect(&[refusing, open][..], Some(Duration::from_secs(10)))
+            .expect("the second should be there");
 
-        assert_eq!(stream.peer_addr().expect("peer"), open);
+        assert_eq!(stream.peer_addr().expect("the peer should be known"), open);
         assert_eq!(
-            stream.read_timeout().expect("read"),
+            stream.read_timeout().expect("the read should succeed"),
             Some(Duration::from_secs(10))
         );
         assert_eq!(
-            stream.write_timeout().expect("write"),
+            stream
+                .write_timeout()
+                .expect("the write timeout should read"),
             Some(Duration::from_secs(10))
         );
-        assert!(stream.nodelay().expect("nodelay"), "Nagle's algorithm off");
+        assert!(
+            stream.nodelay().expect("the delay setting should read"),
+            "Nagle's algorithm off"
+        );
     }
 
     #[test]
     fn a_target_nobody_answers_is_refused_with_its_kind_and_an_empty_one_without() {
         let empty: &[SocketAddr] = &[];
-        let nothing = connect(empty, Some(Duration::from_millis(50))).expect_err("empty");
-        assert!(nothing.io.is_none(), "{nothing}");
+        let nothing = connect(empty, Some(Duration::from_millis(50)))
+            .expect_err("an empty list of addresses should be refused");
+        assert_matches!(nothing.io, None, "{nothing}");
 
         let address = crate::fixture::unheld();
-        let refused = connect(address, Some(Duration::from_millis(500))).expect_err("refused");
+        let refused = connect(address, Some(Duration::from_millis(500)))
+            .expect_err("the call should be refused");
         assert_eq!(
             refused.io,
             Some(io::ErrorKind::ConnectionRefused),
             "{refused}"
         );
-        let unbounded = connect(address.to_string(), None).expect_err("refused");
+        let unbounded = connect(address.to_string(), None).expect_err("the call should be refused");
         assert_eq!(
             unbounded.io,
             Some(io::ErrorKind::ConnectionRefused),
@@ -252,8 +266,8 @@ mod tests {
             first: Duration::from_secs(1),
             times: 8,
         };
-        let refused =
-            connect_by(address, Some(Duration::from_secs(30)), patient).expect_err("refused");
+        let refused = connect_by(address, Some(Duration::from_secs(30)), patient)
+            .expect_err("the call should be refused");
         assert_eq!(
             refused.io,
             Some(io::ErrorKind::ConnectionRefused),

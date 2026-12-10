@@ -25,7 +25,11 @@ mod tests {
         digits
             .chunks(2)
             .map(|pair| {
-                u8::from_str_radix(std::str::from_utf8(pair).expect("ascii"), 16).expect("hex")
+                u8::from_str_radix(
+                    std::str::from_utf8(pair).expect("the hex should be ASCII"),
+                    16,
+                )
+                .expect("the pair should be hex")
             })
             .collect()
     }
@@ -141,8 +145,8 @@ mod tests {
         ];
         for (block, field, size) in independent {
             let mut decoder = Decoder::new(4096);
-            let read = decoder.decode(&hex(block), usize::MAX).expect(block);
-            assert_eq!(read, Decoded::Fields(list(&[field])));
+            let read = decoder.decode(&hex(block), usize::MAX);
+            assert_eq!(read, Ok(Decoded::Fields(list(&[field]))), "{block}");
             assert_eq!(decoder.table().size(), size, "{block}");
         }
         let mut encoder = Encoder::new(4096, false);

@@ -23,6 +23,7 @@ impl<T: Read + Write> Duplex for T {}
 pub type Boxed<'a> = Box<dyn Duplex + Send + 'a>;
 
 /// [`Client`] over a [`Boxed`] connection.
+#[derive(Debug)]
 pub struct BoxedClient<'a>(Client<Boxed<'a>>);
 
 impl<'a> BoxedClient<'a> {
@@ -65,6 +66,7 @@ impl<'a> BoxedClient<'a> {
 }
 
 /// [`Server`] over a [`Boxed`] connection.
+#[derive(Debug)]
 pub struct BoxedServer<'a>(Server<Boxed<'a>>);
 
 impl<'a> BoxedServer<'a> {

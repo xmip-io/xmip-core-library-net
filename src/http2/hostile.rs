@@ -5,6 +5,7 @@
 //! steps: one that never moves, or `xcore::clock::Stepped` where a span
 //! ends.
 
+use std::assert_matches;
 use std::cell::RefCell;
 use std::io::{Cursor, Read, Write};
 use std::rc::Rc;
@@ -46,9 +47,10 @@ impl Write for Scripted {
 /// writes, shared.
 fn peer(frames: &[Frame]) -> (Scripted, Rc<RefCell<Vec<u8>>>) {
     let mut input = Vec::new();
-    frame::write(&mut input, &Frame::new(Kind::Settings, 0, 0, Vec::new())).expect("settings");
+    frame::write(&mut input, &Frame::new(Kind::Settings, 0, 0, Vec::new()))
+        .expect("the SETTINGS should be written");
     for sent in frames {
-        frame::write(&mut input, sent).expect("frame");
+        frame::write(&mut input, sent).expect("the frame should be written");
     }
     let output = Rc::new(RefCell::new(Vec::new()));
     let scripted = Scripted {
@@ -68,7 +70,8 @@ fn still() -> Now {
 /// it ended it.
 fn served(frames: &[Frame], limits: Limits) -> (Connection<Scripted>, Vec<Frame>, bool) {
     let (scripted, output) = peer(frames);
-    let mut connection = Connection::start(scripted, false, limits, still()).expect("started");
+    let mut connection =
+        Connection::start(scripted, false, limits, still()).expect("the connection should start");
     let ended = loop {
         match connection.pump() {
             Ok(true) => {}
@@ -263,9 +266,13 @@ fn a_body_taken_gives_its_window_back_so_the_next_one_fits() {
     let mut wire = PREFACE.to_vec();
     wire.extend_from_slice(scripted.input.get_ref());
     scripted.input = Cursor::new(wire);
-    let mut server = Server::handshake_within(scripted, still(), limits).expect("handshake");
+    let mut server =
+        Server::handshake_within(scripted, still(), limits).expect("the handshake should succeed");
     for id in [1, 3] {
-        let (stream, request) = server.next_request().expect("read").expect("a request");
+        let (stream, request) = server
+            .next_request()
+            .expect("the read should succeed")
+            .expect("a request should be there");
         assert_eq!((stream, request.body.len()), (id, 90_000));
     }
     let written = written(&output.borrow());
@@ -332,26 +339,28 @@ fn a_span_passed_on_the_connections_clock_counts_its_frames_over() {
     let clock = Arc::new(Stepped::default());
     let reading = Arc::clone(&clock);
     let now: Now = Box::new(move || reading.monotonic_nanos());
-    let mut connection = Connection::start(scripted, false, limits, now).expect("started");
+    let mut connection =
+        Connection::start(scripted, false, limits, now).expect("the connection should start");
     for _ in 0..3 {
-        assert!(connection.pump().expect("within the span"));
+        assert!(connection.pump().expect("it should stay within the span"));
     }
     let short = limits.span.checked_sub(std::time::Duration::from_nanos(1));
-    clock.pass(short.expect("a span of a second"));
-    assert!(connection.pump().is_err(), "a nanosecond short of the span");
+    clock.pass(short.expect("a span of a second should be accepted"));
+    assert_matches!(connection.pump(), Err(_), "a nanosecond short of the span");
 
     let (scripted, output_next) = peer(&pings);
     let reading = Arc::clone(&clock);
     let now: Now = Box::new(move || reading.monotonic_nanos());
-    let mut next = Connection::start(scripted, false, limits, now).expect("started");
+    let mut next =
+        Connection::start(scripted, false, limits, now).expect("the connection should start");
     for _ in 0..3 {
-        assert!(next.pump().expect("within the span"));
+        assert!(next.pump().expect("it should stay within the span"));
     }
     clock.pass(limits.span);
     for _ in 0..3 {
-        assert!(next.pump().expect("a new span"));
+        assert!(next.pump().expect("a new span should begin"));
     }
-    assert!(next.pump().is_err(), "a fourth in the new span");
+    assert_matches!(next.pump(), Err(_), "a fourth in the new span");
     assert_eq!(
         goaway(&written(&output.borrow())),
         Some(ErrorCode::EnhanceYourCalm.code())
@@ -376,8 +385,10 @@ fn empty_frames_that_end_something_are_not_counted() {
 #[test]
 fn a_ping_this_side_sent_is_waited_for_and_its_answer_taken() {
     let (scripted, _) = peer(&[Frame::ping(*b"answered", true)]);
-    let mut connection =
-        Connection::start(scripted, true, Limits::DEFAULT, still()).expect("started");
-    connection.ping(*b"answered").expect("answered");
+    let mut connection = Connection::start(scripted, true, Limits::DEFAULT, still())
+        .expect("the connection should start");
+    connection
+        .ping(*b"answered")
+        .expect("the request should be answered");
     assert_eq!(connection.outstanding, [] as [[u8; 8]; 0]);
 }

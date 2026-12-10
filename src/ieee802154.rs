@@ -136,9 +136,18 @@ impl Interface {
                     .map_err(|error| {
                         NetError::from_io(&format!("reading {}", self.name), &error)
                     })?;
-                Ok(read.map(|(length, source)| Heard {
+                let Some((length, source)) = read else {
+                    return Ok(None);
+                };
+                let payload = buffer.get(..length).ok_or_else(|| {
+                    NetError::new(format!(
+                        "{} said it read {length} bytes into a frame of {MAX_FRAME}",
+                        self.name
+                    ))
+                })?;
+                Ok(Some(Heard {
                     source,
-                    payload: buffer[..length].to_vec(),
+                    payload: payload.to_vec(),
                 }))
             }
             _ => {
@@ -182,6 +191,7 @@ fn refused(name: &str, error: &std::io::Error) -> NetError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn a_frame_carries_what_the_phy_holds_less_the_mac() {
@@ -198,9 +208,11 @@ mod tests {
     /// at all — and elsewhere as no interface the system has.
     #[test]
     fn an_interface_not_on_this_machine_is_refused_by_name() {
-        let refused = Interface::open("xmip-absent").expect_err("no such interface");
+        let refused = Interface::open("xmip-absent")
+            .expect_err("an interface that is not there should be refused");
         assert!(refused.message.contains("\"xmip-absent\""), "{refused}");
-        let refused = Interface::open("a-name-past-fifteen").expect_err("too long");
+        let refused =
+            Interface::open("a-name-past-fifteen").expect_err("a name too long should be refused");
         assert!(refused.message.contains("a-name-past-fifteen"), "{refused}");
     }
 
@@ -214,34 +226,36 @@ mod tests {
         let (near, far) = match (Interface::open("wpan0"), Interface::open("wpan1")) {
             (Ok(near), Ok(far)) => (near, far),
             (near, far) => {
-                let why = near.err().or(far.err()).map(|why| why.message);
+                let why = near.err().or_else(|| far.err()).map(|why| why.message);
                 println!("wpan0 and wpan1: SKIPPED: {}", why.unwrap_or_default());
                 return;
             }
         };
         assert_eq!(near.address().pan, far.address().pan, "one PAN");
         let nonce = format!("xmip-{:?}", std::time::Instant::now()).into_bytes();
-        near.send(far.address().short, &nonce).expect("sent");
+        near.send(far.address().short, &nonce)
+            .expect("the send should succeed");
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let heard = loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             let heard = far
                 .receive(left)
-                .expect("read")
-                .expect("a frame within 5 s");
+                .expect("the read should succeed")
+                .expect("a frame should come within 5 s");
             // Another test on the same air may send to it too.
             if heard.payload == nonce {
                 break heard;
             }
         };
         assert_eq!(heard.source, near.address().short);
-        assert!(near.send(far.address().short, &[0; MAX_PAYLOAD]).is_ok());
+        assert_matches!(near.send(far.address().short, &[0; MAX_PAYLOAD]), Ok(()));
         let over = near
             .send(far.address().short, &[0; MAX_PAYLOAD + 1])
-            .expect_err("over");
+            .expect_err("what is over the limit should be refused");
         assert!(over.message.contains("over the 116"), "{over}");
-        assert!(
-            near.receive(Duration::ZERO).is_ok(),
+        assert_matches!(
+            near.receive(Duration::ZERO),
+            Ok(_),
             "a look returns at once"
         );
     }

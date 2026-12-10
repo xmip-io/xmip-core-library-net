@@ -75,6 +75,7 @@ mod tests {
     use super::frame::{self, ACK, Frame, Kind};
     use super::*;
     use crate::http::{Request, Response};
+    use std::assert_matches;
     use std::io::{ErrorKind, Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::thread::JoinHandle;
@@ -92,15 +93,20 @@ mod tests {
     fn pair<T: Send + 'static>(
         far: impl FnOnce(TcpStream) -> T + Send + 'static,
     ) -> (TcpStream, JoinHandle<T>) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let address = listener.local_addr().expect("address");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("the bind should succeed");
+        let address = listener
+            .local_addr()
+            .expect("the listener should have an address");
         let serving = std::thread::spawn(move || {
-            let (socket, _) = listener.accept().expect("accept");
-            socket.set_read_timeout(WAIT).expect("timeout");
+            let (socket, _) = listener.accept().expect("the accept should succeed");
+            socket
+                .set_read_timeout(WAIT)
+                .expect("the timeout should be set");
             far(socket)
         });
-        let near = TcpStream::connect(address).expect("connect");
-        near.set_read_timeout(WAIT).expect("timeout");
+        let near = TcpStream::connect(address).expect("the connect should succeed");
+        near.set_read_timeout(WAIT)
+            .expect("the timeout should be set");
         (near, serving)
     }
 
@@ -115,51 +121,64 @@ mod tests {
                     .body(&body)
                     .trailer("x-checksum", &request.body.len().to_string())
             })
-            .expect("served")
+            .expect("the request should be served")
         });
-        let mut client = Client::handshake(near, "http", still()).expect("handshake");
+        let mut client =
+            Client::handshake(near, "http", still()).expect("the handshake should succeed");
         let posted = Request::new("POST", "/orders")
             .query("id", "7")
             .header("Host", "example")
             .body(b"abc");
-        let answer = client.send(&posted).expect("answered");
+        let answer = client
+            .send(&posted)
+            .expect("the request should be answered");
         assert_eq!((answer.status, answer.reason.as_str()), (200, "OK"));
         assert_eq!(answer.body, b"cba");
         assert_eq!(answer.header_value("content-type"), Some("text/plain"));
         assert_eq!(answer.trailer_value("x-checksum"), Some("3"));
-        let empty = client.send(&Request::new("GET", "/")).expect("second");
+        let empty = client
+            .send(&Request::new("GET", "/"))
+            .expect("the second should be there");
         assert_eq!(empty.body, [] as [u8; 0]);
-        client.ping().expect("pong");
+        client.ping().expect("the PING should be answered");
         client.close();
-        assert_eq!(far.join().expect("thread"), 2);
+        assert_eq!(
+            far.join().expect("the thread should end without a panic"),
+            2
+        );
     }
 
     #[test]
     fn a_body_past_the_window_stalls_and_resumes_both_ways() {
         let big: Vec<u8> = (0..300_000u32)
-            .map(|i| u8::try_from(i % 251).expect("byte"))
+            .map(|i| u8::try_from(i % 251).expect("the value should fit a byte"))
             .collect();
         let sent = big.clone();
         let (near, far) = pair(move |socket| {
-            let mut server = Server::handshake(socket, still()).expect("handshake");
-            let (id, request) = server.next_request().expect("read").expect("one");
+            let mut server =
+                Server::handshake(socket, still()).expect("the handshake should succeed");
+            let (id, request) = server
+                .next_request()
+                .expect("the read should succeed")
+                .expect("the first should be there");
             assert_eq!(request.body, sent);
             server
                 .respond(id, &Response::new(200).body(&sent))
-                .expect("answered");
+                .expect("the request should be answered");
             let stalls = server.stalls();
             server.close();
             stalls
         });
-        let mut client = Client::handshake(near, "http", still()).expect("handshake");
+        let mut client =
+            Client::handshake(near, "http", still()).expect("the handshake should succeed");
         let answer = client
             .send(&Request::new("PUT", "/big").body(&big))
-            .expect("answered");
+            .expect("the request should be answered");
         assert_eq!(answer.body, big);
         assert!(client.stalls() > 0, "the request never met a shut window");
         client.close();
         assert!(
-            far.join().expect("thread") > 0,
+            far.join().expect("the thread should end without a panic") > 0,
             "the answer never met a shut window"
         );
     }
@@ -170,18 +189,25 @@ mod tests {
         // read, never gathered, past the frame size and the window.
         const LENGTH: usize = 300_017;
         let whole: Vec<u8> = (0..LENGTH)
-            .map(|at| u8::try_from(at % 251).expect("byte"))
+            .map(|at| u8::try_from(at % 251).expect("the value should fit a byte"))
             .collect();
         let expected = whole.clone();
         let (near, far) = pair(move |socket| {
-            let mut server = Server::handshake(socket, still()).expect("handshake");
-            let (id, request) = server.next_request().expect("read").expect("one");
+            let mut server =
+                Server::handshake(socket, still()).expect("the handshake should succeed");
+            let (id, request) = server
+                .next_request()
+                .expect("the read should succeed")
+                .expect("the first should be there");
             let arrived = request.body == expected;
-            server.respond(id, &Response::new(201)).expect("answered");
+            server
+                .respond(id, &Response::new(201))
+                .expect("the request should be answered");
             server.close();
             arrived
         });
-        let mut client = Client::handshake(near, "http", still()).expect("handshake");
+        let mut client =
+            Client::handshake(near, "http", still()).expect("the handshake should succeed");
         let mut pieces = 0;
         let body = crate::http::Streamed::new(LENGTH as u64, |sink| {
             for piece in whole.chunks(8 * 1024) {
@@ -193,12 +219,12 @@ mod tests {
         });
         let answer = client
             .send_from(&Request::new("PUT", "/big"), body)
-            .expect("answered");
+            .expect("the request should be answered");
         assert_eq!((answer.status, pieces), (201, LENGTH.div_ceil(8 * 1024)));
         assert!(client.stalls() > 0, "the body never met a shut window");
         client.close();
         assert!(
-            far.join().expect("thread"),
+            far.join().expect("the thread should end without a panic"),
             "the body arrived whole and in order"
         );
     }
@@ -206,56 +232,84 @@ mod tests {
     #[test]
     fn a_goaway_lets_the_taken_stream_finish_and_refuses_the_next() {
         let (near, far) = pair(|socket| {
-            let mut server = Server::handshake(socket, still()).expect("handshake");
-            let (id, _) = server.next_request().expect("read").expect("one");
-            server.go_away().expect("going away");
-            server.respond(id, &Response::new(204)).expect("answered");
-            assert!(server.next_request().expect("read").is_none());
+            let mut server =
+                Server::handshake(socket, still()).expect("the handshake should succeed");
+            let (id, _) = server
+                .next_request()
+                .expect("the read should succeed")
+                .expect("the first should be there");
+            server.go_away().expect("the GOAWAY should be sent");
+            server
+                .respond(id, &Response::new(204))
+                .expect("the request should be answered");
+            assert_matches!(
+                server.next_request().expect("the read should succeed"),
+                None
+            );
         });
-        let mut client = Client::handshake(near, "http", still()).expect("handshake");
+        let mut client =
+            Client::handshake(near, "http", still()).expect("the handshake should succeed");
         assert_eq!(
             client
                 .send(&Request::new("GET", "/1"))
-                .expect("first")
+                .expect("the first should be there")
                 .status,
             204
         );
         assert!(client.going_away(), "the GOAWAY came before the answer");
-        let refused = client.send(&Request::new("GET", "/2")).expect_err("gone");
+        let refused = client
+            .send(&Request::new("GET", "/2"))
+            .expect_err("a send after the peer went away should fail");
         assert_eq!(refused.io, Some(ErrorKind::ConnectionAborted), "{refused}");
         drop(client);
-        far.join().expect("thread");
+        far.join().expect("the thread should end without a panic");
     }
 
     #[test]
     fn a_stream_above_the_goaways_last_is_refused_as_not_processed() {
         let (near, far) = pair(|mut socket| {
             let mut preface = [0u8; 24];
-            socket.read_exact(&mut preface).expect("preface");
+            socket
+                .read_exact(&mut preface)
+                .expect("the preface should pass");
             assert_eq!(&preface, PREFACE);
-            frame::write(&mut socket, &Frame::new(Kind::Settings, 0, 0, Vec::new())).expect("s");
-            frame::write(&mut socket, &Frame::goaway(0, ErrorCode::NoError, b"bye")).expect("g");
+            frame::write(&mut socket, &Frame::new(Kind::Settings, 0, 0, Vec::new()))
+                .expect("the SETTINGS should be written");
+            frame::write(&mut socket, &Frame::goaway(0, ErrorCode::NoError, b"bye"))
+                .expect("the GOAWAY should be written");
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the far end waits for the client to close, however it closes"
+            )]
             let _ = socket.read_to_end(&mut Vec::new());
         });
-        let mut client = Client::handshake(near, "https", still()).expect("handshake");
-        let refused = client.send(&Request::new("GET", "/")).expect_err("refused");
+        let mut client =
+            Client::handshake(near, "https", still()).expect("the handshake should succeed");
+        let refused = client
+            .send(&Request::new("GET", "/"))
+            .expect_err("the call should be refused");
         assert_eq!(refused.io, Some(ErrorKind::ConnectionAborted), "{refused}");
         drop(client);
-        far.join().expect("thread");
+        far.join().expect("the thread should end without a panic");
     }
 
     /// What a server answers a client that writes `frames` after its
     /// preface and `SETTINGS`: every frame, up to the connection's end.
     fn answered(frames: &[Frame]) -> Vec<Frame> {
         let (mut near, far) = pair(|socket| {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the frames the server wrote back are the test's, not how serving ended"
+            )]
             let _ = serve(socket, still(), |_| Response::new(200));
         });
-        near.write_all(PREFACE).expect("preface");
-        frame::write(&mut near, &Frame::new(Kind::Settings, 0, 0, Vec::new())).expect("settings");
+        near.write_all(PREFACE).expect("the preface should pass");
+        frame::write(&mut near, &Frame::new(Kind::Settings, 0, 0, Vec::new()))
+            .expect("the SETTINGS should be written");
         for sent in frames {
-            frame::write(&mut near, sent).expect("frame");
+            frame::write(&mut near, sent).expect("the frame should be written");
         }
-        near.flush().expect("flush");
+        near.flush().expect("the flush should succeed");
         let mut back = Vec::new();
         while let Ok(Some(frame)) = frame::read(&mut near, 1 << 20) {
             let goaway = frame.kind == Kind::Goaway;
@@ -265,7 +319,7 @@ mod tests {
             }
         }
         drop(near);
-        far.join().expect("thread");
+        far.join().expect("the thread should end without a panic");
         back
     }
 
@@ -306,12 +360,12 @@ mod tests {
         let reset = back
             .iter()
             .find(|frame| frame.kind == Kind::RstStream)
-            .expect("reset");
+            .expect("a RST_STREAM should be there");
         assert_eq!(
             (reset.stream, reset.word(0)),
             (1, Some(ErrorCode::Protocol.code()))
         );
-        let goaway = back.last().expect("goaway");
+        let goaway = back.last().expect("a GOAWAY should be there");
         assert_eq!(goaway.kind, Kind::Goaway);
         assert_eq!(goaway.word(4), Some(ErrorCode::Protocol.code()));
     }
@@ -333,7 +387,7 @@ mod tests {
         let head = back
             .iter()
             .find(|frame| frame.kind == Kind::Headers)
-            .expect("answer");
+            .expect("the answer should read");
         assert_eq!(head.stream, 1);
         assert!(head.has(frame::END_STREAM));
     }
@@ -345,7 +399,8 @@ mod tests {
     #[test]
     fn a_field_that_would_end_its_line_is_refused_before_it_is_written_both_ways() {
         let (near, far) = pair(|socket| {
-            let mut server = Server::handshake(socket, still()).expect("handshake");
+            let mut server =
+                Server::handshake(socket, still()).expect("the handshake should succeed");
             let (mut streams, mut refused) = (Vec::new(), Vec::new());
             let trailed = Response::new(200).body(b"x");
             for answer in [
@@ -353,7 +408,10 @@ mod tests {
                 trailed.trailer("grpc-message", "a\0b"),
                 Response::new(204),
             ] {
-                let (id, _) = server.next_request().expect("read").expect("one");
+                let (id, _) = server
+                    .next_request()
+                    .expect("the read should succeed")
+                    .expect("the first should be there");
                 streams.push(id);
                 if let Err(failure) = server.respond(id, &answer) {
                     refused.push(failure.message);
@@ -362,22 +420,29 @@ mod tests {
             server.close();
             (streams, refused)
         });
-        let mut client = Client::handshake(near, "http", still()).expect("handshake");
+        let mut client =
+            Client::handshake(near, "http", still()).expect("the handshake should succeed");
         for value in ["a\r\nhost: b", "a\nb", "a\rb", "a\0b"] {
             let request = Request::new("GET", "/").header("X-Said", value);
-            let refused = client.send(&request).expect_err(value);
+            let Err(refused) = client.send(&request) else {
+                panic!("{value:?} should be refused");
+            };
             assert!(refused.message.contains("x-said"), "{refused}");
         }
         let path = Request::new("GET", "/a HTTP/1.1\r\nhost: b");
-        assert!(client.send(&path).is_err(), "a path too");
+        assert_matches!(client.send(&path), Err(_), "a path too");
         for _ in 0..2 {
-            let reset = client.send(&Request::new("GET", "/")).expect_err("reset");
+            let reset = client
+                .send(&Request::new("GET", "/"))
+                .expect_err("a reset stream should fail the send");
             assert!(reset.message.contains("Internal"), "{reset}");
         }
-        let answer = client.send(&Request::new("GET", "/")).expect("answered");
+        let answer = client
+            .send(&Request::new("GET", "/"))
+            .expect("the request should be answered");
         assert_eq!(answer.status, 204);
         client.close();
-        let (streams, refused) = far.join().expect("thread");
+        let (streams, refused) = far.join().expect("the thread should end without a panic");
         assert_eq!(streams, [1, 3, 5], "no refused request took a stream");
         assert_eq!(refused.len(), 2, "{refused:?}");
         assert!(refused[0].contains("x-said"), "{refused:?}");

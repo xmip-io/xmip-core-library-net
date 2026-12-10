@@ -10,8 +10,13 @@
 //! amendment 2026-11-15). Until 2026-11-14 this was the pipe's alone, in
 //! its `io`; public since 2026-11-15, as the serial technology's port
 //! waited its own way until then.
-#![allow(unsafe_code)]
+#![expect(
+    unsafe_code,
+    reason = "an overlapped operation is waited for, cancelled and read through Windows' C \
+              interface"
+)]
 
+use std::fmt;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
@@ -66,12 +71,30 @@ impl Drop for Event {
     }
 }
 
+/// An event, its handle unprinted: a handle's number says nothing to a
+/// reader.
+impl fmt::Debug for Event {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("Event").finish_non_exhaustive()
+    }
+}
+
 /// What an operation is on: a file, a pipe's or a serial port's handle, or
 /// a socket.
 #[derive(Clone, Copy)]
 pub enum On {
     File(HANDLE),
     Socket(SOCKET),
+}
+
+/// Which kind of handle, a handle's number unprinted.
+impl fmt::Debug for On {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::File(_) => "File",
+            Self::Socket(_) => "Socket",
+        })
+    }
 }
 
 impl On {

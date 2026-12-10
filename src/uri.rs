@@ -38,10 +38,12 @@ pub fn file_of(uri_path: &str) -> PathBuf {
 /// a Location is entered with names, before it is a path.
 #[must_use]
 pub fn file_text_of(uri_path: &str) -> &str {
-    let bytes = uri_path.as_bytes();
-    let drive =
-        bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':';
-    if drive { &uri_path[1..] } else { uri_path }
+    match uri_path.strip_prefix('/') {
+        Some(drive) if matches!(drive.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic()) => {
+            drive
+        }
+        _ => uri_path,
+    }
 }
 
 #[cfg(test)]

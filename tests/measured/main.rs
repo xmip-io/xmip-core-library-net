@@ -51,7 +51,7 @@ fn a_connect_nobody_listens_for_is_refused_at_once_and_one_answered_as_quick() {
     // connect's own time: a busy machine preempts some rounds.
     let bound = Duration::from_millis(2);
     let (refused, said) = connects("a connect refused", fixture::unheld(), || {});
-    let error = said.expect_err("nobody listens");
+    let error = said.expect_err("a port nobody listens on should be refused");
     assert_eq!(
         error.io,
         Some(std::io::ErrorKind::ConnectionRefused),
@@ -61,13 +61,15 @@ fn a_connect_nobody_listens_for_is_refused_at_once_and_one_answered_as_quick() {
 
     // Each connection taken off the listener's backlog, so none waits for
     // room in it.
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bound");
-    let address = listener.local_addr().expect("address");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("it should bind");
+    let address = listener
+        .local_addr()
+        .expect("the listener should have an address");
     let (answered, said) = connects("a connect answered", address, || {
         // bounded: the connect just timed is in the backlog already
-        drop(listener.accept().expect("taken"));
+        drop(listener.accept().expect("it should be taken"));
     });
-    said.expect("answered");
+    said.expect("the request should be answered");
     assert!(answered.fastest_of_five < bound, "answered: {answered:?}");
 
     // However often a lost SYN would be sent again, a refusal is not asked
@@ -80,7 +82,7 @@ fn a_connect_nobody_listens_for_is_refused_at_once_and_one_answered_as_quick() {
     let what = "a connect refused, eight retransmissions lent";
     let (patient, said) = connects(what, fixture::unheld(), || {});
     retransmit_by(RETRANSMISSION);
-    let error = said.expect_err("nobody listens");
+    let error = said.expect_err("a port nobody listens on should be refused");
     assert_eq!(
         error.io,
         Some(std::io::ErrorKind::ConnectionRefused),
@@ -99,7 +101,12 @@ fn a_target_read_per_message_costs_a_scan_of_it() {
             for _ in 0..2_000 {
                 let text = black_box("mqtt://[::1]:1883/a/b?x=1#f");
                 let target = Target::under(&["mqtt"], text);
-                black_box(target.expect("read").segments().expect("segments"));
+                black_box(
+                    target
+                        .expect("the read should succeed")
+                        .segments()
+                        .expect("the segments should read"),
+                );
             }
             began.elapsed()
         })
@@ -123,7 +130,7 @@ fn fresh(name: &str) -> PathBuf {
 fn an_accept_nobody_answers_gives_up_soon_after_its_wait() {
     // The fastest of five over twenty rounds; until 2026-11-14 each of three
     // was held alone.
-    let listener = Listener::bind(&fresh("nobody"), &[]).expect("made");
+    let listener = Listener::bind(&fresh("nobody"), &[]).expect("it should be made");
     let waited = (0..20)
         .map(|_| {
             let began = Instant::now();

@@ -188,11 +188,11 @@ const MAX_INTERIM: usize = 16;
 fn read_answer(reader: &mut impl BufRead) -> Result<(Response, Framing), NetError> {
     for _ in 0..=MAX_INTERIM {
         let head = read_head(reader)?;
-        let line = head
-            .first()
+        let (line, rest) = head
+            .split_first()
             .ok_or_else(|| NetError::new("the connection closed before an answer"))?;
         let (status, reason) = status_line(line)?;
-        let headers = fields(&head[1..])?;
+        let headers = fields(rest)?;
         if (100..200).contains(&status) && status != 101 {
             continue;
         }
@@ -257,7 +257,7 @@ pub fn read_request(reader: &mut impl BufRead) -> Result<Option<Request>, NetErr
 /// two readers could read apart.
 pub fn read_request_head(reader: &mut impl BufRead) -> Result<Option<Request>, NetError> {
     let head = read_head(reader)?;
-    let Some(line) = head.first() else {
+    let Some((line, rest)) = head.split_first() else {
         return Ok(None);
     };
     let mut words = line.split_whitespace();
@@ -271,7 +271,7 @@ pub fn read_request_head(reader: &mut impl BufRead) -> Result<Option<Request>, N
         method: method.to_string(),
         path,
         query,
-        headers: fields(&head[1..])?,
+        headers: fields(rest)?,
         body: Vec::new(),
     }))
 }
@@ -298,7 +298,11 @@ pub fn read_request_or_refuse<S: Read + Write>(
 /// holds its connection whole reads by [`read_request_or_refuse`].
 pub fn refuse(writer: &mut impl Write, failure: &NetError) {
     if failure.io.is_none() {
-        drop(write_response(writer, &Response::new(400)));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "an answer that cannot be written ends the connection either way"
+        )]
+        let _ = write_response(writer, &Response::new(400));
     }
 }
 
@@ -354,6 +358,7 @@ fn find<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
     use std::collections::VecDeque;
 
     /// A connection that has `chunks` to give, as they arrive: a read
@@ -413,11 +418,11 @@ mod tests {
             .header("Content-Type", "application/json")
             .body(b"{}");
 
-        let answer = exchange(&mut connection, &request).expect("answered");
+        let answer = exchange(&mut connection, &request).expect("the request should be answered");
 
         assert_eq!((answer.status, answer.reason.as_str()), (204, "No Content"));
         assert_eq!(
-            String::from_utf8(connection.written).expect("text"),
+            String::from_utf8(connection.written).expect("the bytes should be text"),
             "POST /v1/data/allow HTTP/1.1\r\nHost: [::1]:8181\r\n\
              Content-Type: application/json\r\nContent-Length: 2\r\n\
              Connection: close\r\n\r\n{}"
@@ -431,22 +436,27 @@ mod tests {
             .header("Host", "s3.local")
             .body(b"UNA");
         let mut both = wire(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
-        let response = exchange(&mut both, &request).expect("exchanged");
+        let response = exchange(&mut both, &request).expect("the exchange should succeed");
         assert_eq!(
             (response.status, response.body.as_slice()),
             (200, &b"ok"[..])
         );
         let written = both.written;
         assert!(written.starts_with(b"PUT /bucket/in/1%20a.edi?prefix=in%2F HTTP/1.1\r\n"));
-        let read = read_request(&mut &written[..]).expect("read").expect("one");
+        let read = read_request(&mut &written[..])
+            .expect("the read should succeed")
+            .expect("the first should be there");
         assert_eq!(read.method, "PUT");
         assert_eq!(read.path, "/bucket/in/1%20a.edi");
         assert_eq!(read.query_value("prefix"), Some("in/"));
         assert_eq!(read.query_value("absent"), None);
         assert_eq!(read.header_value("host"), Some("s3.local"));
         assert_eq!(read.body, b"UNA");
-        assert!(read_request(&mut &b""[..]).expect("closed").is_none());
-        assert!(read_request(&mut &b"GET\r\n\r\n"[..]).is_err());
+        assert_matches!(
+            read_request(&mut &b""[..]).expect("the end should read as nothing"),
+            None
+        );
+        assert_matches!(read_request(&mut &b"GET\r\n\r\n"[..]), Err(_));
     }
 
     #[test]
@@ -457,17 +467,22 @@ mod tests {
         let unframed = b"HTTP/1.0 200 OK\r\n\r\nto the end";
 
         for bytes in [&plain[..], &chunked[..]] {
-            let read = answer(bytes).expect("read");
-            assert_eq!(read.text().expect("text"), "{\"result\":true}");
+            let read = answer(bytes).expect("the read should succeed");
+            assert_eq!(
+                read.text().expect("the bytes should be text"),
+                "{\"result\":true}"
+            );
         }
-        let read = answer(unframed).expect("read");
-        assert_eq!(read.text().expect("text"), "to the end");
+        let read = answer(unframed).expect("the read should succeed");
+        assert_eq!(read.text().expect("the bytes should be text"), "to the end");
     }
 
     #[test]
     fn a_body_that_is_not_utf_8_is_refused_as_text_and_kept_whole_as_bytes() {
         let binary = Response::new(200).body(&[0x7b, 0xff, 0xfe, 0x7d]);
-        let refused = binary.text().expect_err("not text");
+        let refused = binary
+            .text()
+            .expect_err("bytes that are not text should be refused");
         assert!(refused.to_string().contains("not UTF-8"), "{refused}");
         assert_eq!(binary.body, [0x7b, 0xff, 0xfe, 0x7d]);
     }
@@ -478,12 +493,12 @@ mod tests {
         let switching = Response::new(101)
             .header("Upgrade", "websocket")
             .header("Connection", "Upgrade");
-        write_response(&mut written, &switching).expect("written");
+        write_response(&mut written, &switching).expect("the write should succeed");
         assert_eq!(
             written,
             b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
         );
-        let read = read_response(&mut &written[..]).expect("read");
+        let read = read_response(&mut &written[..]).expect("the read should succeed");
         assert_eq!(read.status, 101);
         assert_eq!(read.header_value("upgrade"), Some("websocket"));
     }
@@ -494,38 +509,50 @@ mod tests {
             .header("Host", "dav.example")
             .header("Connection", "keep-alive");
         let mut written = Vec::new();
-        write_request(&mut written, &kept).expect("written");
-        write_request(&mut written, &Request::new("GET", "/orders/1")).expect("written");
+        write_request(&mut written, &kept).expect("the write should succeed");
+        write_request(&mut written, &Request::new("GET", "/orders/1"))
+            .expect("the write should succeed");
         let text = String::from_utf8_lossy(&written);
         assert_eq!(text.matches("Connection:").count(), 2, "{text}");
         assert!(text.contains("Connection: keep-alive\r\n"), "{text}");
         let mut reader = &written[..];
-        let first = read_request(&mut reader).expect("read").expect("one");
+        let first = read_request(&mut reader)
+            .expect("the read should succeed")
+            .expect("the first should be there");
         assert_eq!(first.method, "PROPFIND");
-        let second = read_request(&mut reader).expect("read").expect("two");
+        let second = read_request(&mut reader)
+            .expect("the read should succeed")
+            .expect("the second should be there");
         assert_eq!(second.path, "/orders/1");
         let mut answers = Vec::new();
         let open = Response::new(204).header("Connection", "keep-alive");
-        write_response(&mut answers, &open).expect("written");
-        write_response(&mut answers, &Response::new(207).body(b"<a/>")).expect("written");
+        write_response(&mut answers, &open).expect("the write should succeed");
+        write_response(&mut answers, &Response::new(207).body(b"<a/>"))
+            .expect("the write should succeed");
         assert!(answers.starts_with(b"HTTP/1.1 204 No Content\r\n"));
         let mut reader = &answers[..];
-        assert_eq!(read_response(&mut reader).expect("204").body, [] as [u8; 0]);
-        let multi = read_response(&mut reader).expect("207");
+        assert_eq!(
+            read_response(&mut reader)
+                .expect("the 204 answer should read")
+                .body,
+            [] as [u8; 0]
+        );
+        let multi = read_response(&mut reader).expect("the 207 answer should read");
         assert_eq!((multi.status, multi.body.as_slice()), (207, &b"<a/>"[..]));
     }
 
     #[test]
     fn the_status_and_its_phrase_are_kept_and_headers_are_found_in_any_case() {
-        let read =
-            answer(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic\r\n\r\n").expect("read");
+        let read = answer(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic\r\n\r\n")
+            .expect("the read should succeed");
 
         assert_eq!((read.status, read.reason.as_str()), (401, "Unauthorized"));
         assert_eq!(read.header_value("www-authenticate"), Some("Basic"));
 
         let mut written = Vec::new();
-        write_response(&mut written, &Response::new(404).body(b"<Error/>")).expect("written");
-        let back = answer(&written).expect("read");
+        write_response(&mut written, &Response::new(404).body(b"<Error/>"))
+            .expect("the write should succeed");
+        let back = answer(&written).expect("the read should succeed");
         assert_eq!((back.status, back.body.as_slice()), (404, &b"<Error/>"[..]));
     }
 
@@ -548,7 +575,7 @@ mod tests {
             over.as_bytes(),
         ];
         for bytes in refused {
-            assert!(answer(bytes).is_err(), "{}", String::from_utf8_lossy(bytes));
+            assert_matches!(answer(bytes), Err(_), "{}", String::from_utf8_lossy(bytes));
         }
     }
 
@@ -557,16 +584,18 @@ mod tests {
         for body in [&b"abc"[..], b""] {
             let sent = Response::new(200).body(body).trailer("grpc-status", "0");
             let mut written = Vec::new();
-            write_response(&mut written, &sent).expect("written");
+            write_response(&mut written, &sent).expect("the write should succeed");
             let text = String::from_utf8_lossy(&written);
             assert!(text.contains("Transfer-Encoding: chunked\r\n"), "{text}");
             assert!(!text.contains("Content-Length"), "{text}");
-            let back = answer(&written).expect("read");
+            let back = answer(&written).expect("the read should succeed");
             assert_eq!(back.body, body);
             assert_eq!(back.trailer_value("GRPC-Status"), Some("0"));
         }
         assert_eq!(
-            answer(b"HTTP/1.1 200 OK\r\n\r\n").expect("read").trailers,
+            answer(b"HTTP/1.1 200 OK\r\n\r\n")
+                .expect("the read should succeed")
+                .trailers,
             [] as [(String, String); 0]
         );
     }
@@ -575,11 +604,16 @@ mod tests {
     fn a_request_without_a_length_has_no_body() {
         let mut reader = &b"POST / HTTP/1.1\r\nHost: x\r\n\r\nGET /next HTTP/1.1\r\n\r\n"[..];
 
-        let first = read_request(&mut reader).expect("read").expect("one");
+        let first = read_request(&mut reader)
+            .expect("the read should succeed")
+            .expect("the first should be there");
 
         assert_eq!(first.body, [] as [u8; 0]);
         assert_eq!(
-            read_request(&mut reader).expect("read").expect("two").path,
+            read_request(&mut reader)
+                .expect("the read should succeed")
+                .expect("the second should be there")
+                .path,
             "/next"
         );
     }
@@ -603,9 +637,11 @@ mod tests {
         ];
         for (answer, reusable) in cases {
             let mut connection = BufReader::new(wire(answer));
-            let (_, kept) = held(&mut connection, &request).expect("answered");
+            let (_, kept) =
+                held(&mut connection, &request).expect("the request should be answered");
             assert_eq!(kept, reusable, "{}", String::from_utf8_lossy(answer));
-            let written = String::from_utf8(connection.into_inner().written).expect("text");
+            let written = String::from_utf8(connection.into_inner().written)
+                .expect("the bytes should be text");
             assert!(!written.contains("Connection:"), "{written}");
         }
     }
@@ -623,8 +659,11 @@ mod tests {
             .body(b"ok");
         let together = [interim, first, second].concat();
         for (connection, how) in [
-            (wire(&together), "together"),
-            (apart(&[interim, first, second]), "apart"),
+            (wire(&together), "the answers sent together should read"),
+            (
+                apart(&[interim, first, second]),
+                "the answers sent apart should read",
+            ),
         ] {
             let mut connection = BufReader::new(connection);
             let (answer, kept) = held(&mut connection, &request).expect(how);
@@ -665,13 +704,16 @@ mod tests {
         });
         let request = Request::new("PUT", "/orders/1").header("Host", "example");
         let mut connection = BufReader::new(wire(b"HTTP/1.1 201 Created\r\n\r\n"));
-        let (answer, _) = exchange_kept(&mut connection, &request, body).expect("answered");
+        let (answer, _) =
+            exchange_kept(&mut connection, &request, body).expect("the request should be answered");
         assert_eq!(
             (answer.status, pieces.get()),
             (201, LENGTH.div_ceil(8 * 1024))
         );
         let written = connection.into_inner().written;
-        let read = read_request(&mut &written[..]).expect("read").expect("one");
+        let read = read_request(&mut &written[..])
+            .expect("the read should succeed")
+            .expect("the first should be there");
         assert_eq!(read.header_value("content-length"), Some("196625"));
         assert!(read.body == whole, "the body arrived whole and in order");
     }
@@ -680,7 +722,7 @@ mod tests {
     fn a_101_is_the_final_answer_and_what_follows_it_the_new_protocol_s() {
         let mut reader = &b"HTTP/1.1 100 Continue\r\n\r\n\
             HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n\x81\x00"[..];
-        let switched = read_response(&mut reader).expect("read");
+        let switched = read_response(&mut reader).expect("the read should succeed");
         assert_eq!(switched.status, 101);
         assert_eq!(reader, b"\x81\x00");
     }
@@ -690,23 +732,29 @@ mod tests {
         let continued = "HTTP/1.1 100 Continue\r\n\r\n";
         let last = "HTTP/1.1 204 No Content\r\n\r\n";
         let within = format!("{}{last}", continued.repeat(MAX_INTERIM));
-        assert_eq!(answer(within.as_bytes()).expect("read").status, 204);
+        assert_eq!(
+            answer(within.as_bytes())
+                .expect("the read should succeed")
+                .status,
+            204
+        );
         let past = format!("{}{last}", continued.repeat(MAX_INTERIM + 1));
-        assert!(answer(past.as_bytes()).is_err());
+        assert_matches!(answer(past.as_bytes()), Err(_));
     }
 
     #[test]
     fn a_request_refused_is_answered_400_and_a_broken_connection_not_at_all() {
         let apart = &b"POST / HTTP/1.1\r\nContent-Length : 3\r\n\r\nabc"[..];
         let mut connection = BufReader::new(wire(apart));
-        read_request_or_refuse(&mut connection).expect_err("whitespace before the colon");
-        let back = answer(&connection.into_inner().written).expect("an answer");
+        read_request_or_refuse(&mut connection)
+            .expect_err("whitespace before the colon should be refused");
+        let back = answer(&connection.into_inner().written).expect("an answer should be there");
         assert_eq!(back.status, 400);
         assert_eq!(back.header_value("connection"), Some("close"));
         let good = &b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"[..];
         let mut connection = BufReader::new(wire(good));
-        let read = read_request_or_refuse(&mut connection).expect("read");
-        assert_eq!(read.expect("one").path, "/");
+        let read = read_request_or_refuse(&mut connection).expect("the read should succeed");
+        assert_eq!(read.expect("the first should be there").path, "/");
         assert_eq!(
             connection.into_inner().written,
             b"",

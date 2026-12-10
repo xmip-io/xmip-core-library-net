@@ -30,7 +30,9 @@ pub struct Offered<'a> {
 impl std::fmt::Debug for Offered<'_> {
     /// The user alone: a secret is never printed.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Offered").field("user", &self.user).finish()
+        f.debug_struct("Offered")
+            .field("user", &self.user)
+            .finish_non_exhaustive()
     }
 }
 
