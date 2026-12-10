@@ -122,7 +122,11 @@ mod tests {
         reach_by(None);
         let unlent = reach(&direct.local_addr().expect("address").to_string(), within);
         assert!(unlent.is_ok(), "nothing lent: connected directly");
-        let asked = routing.asked.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let asked = routing
+            .asked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         assert_eq!(
             asked.len(),
             2,
