@@ -1,5 +1,5 @@
 //! A crossing's dial: the one way a node reaches a far end outside its
-//! cluster, within the infrastructure's proxy settings (ADR-0078; the
+//! cluster, within the infrastructure's proxy settings (ADR-0079; the
 //! owner, 2026-12-09: *Xmip may reach, but firewall and proxy settings make
 //! the rules for reach of Xmip*).
 //!

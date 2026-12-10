@@ -1,6 +1,6 @@
 //! What a connection a node accepted is for, where a reverse proxy or a
 //! load balancer the cluster trusts stands in front of it and says so
-//! (ADR-0078): the PROXY protocol's header before its first byte, or the
+//! (ADR-0079): the PROXY protocol's header before its first byte, or the
 //! `Forwarded` or `X-Forwarded-For` header of the request it relays.
 //!
 //! The rule is a [`Front`] the node lends the process as it starts

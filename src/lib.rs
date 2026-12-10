@@ -10,7 +10,7 @@
 //! ([`Retransmission`]), a crossing reached within the infrastructure's
 //! proxy settings, through the [`Reach`] the node lends ([`reach`]), and
 //! whom an accepted connection is for where a trusted proxy in front says
-//! so, through the [`Front`] it lends ([`fronted`]; ADR-0078), reading off
+//! so, through the [`Front`] it lends ([`fronted`]; ADR-0079), reading off
 //! a connection under a ceiling ([`read`]), a length-prefixed frame as Xmip's node-to-node
 //! protocols write one ([`frame`]) and the one refusal of a size over a ceiling
 //! ([`ceiling`]), a head as the line-oriented protocols write
