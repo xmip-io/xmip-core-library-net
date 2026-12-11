@@ -104,6 +104,13 @@ impl Interface {
     ///
     /// # Errors
     /// A payload over [`MAX_PAYLOAD`], or a send the kernel refused.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            clippy::unused_self,
+            reason = "only Linux opens an interface; elsewhere none is open"
+        )
+    )]
     pub fn send(&self, destination: u16, payload: &[u8]) -> Result<(), NetError> {
         crate::ceiling::within(payload.len(), MAX_PAYLOAD, "one 802.15.4 frame carries")?;
         cfg_select! {
@@ -128,6 +135,13 @@ impl Interface {
     ///
     /// # Errors
     /// A read the kernel refused.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            clippy::unused_self,
+            reason = "only Linux opens an interface; elsewhere none is open"
+        )
+    )]
     pub fn receive(&self, timeout: Duration) -> Result<Option<Heard>, NetError> {
         cfg_select! {
             target_os = "linux" => {
