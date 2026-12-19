@@ -71,6 +71,8 @@ pub struct Counts {
     limits: Mutex<Limits>,
     connections: Arc<AtomicUsize>,
     handshakes: Arc<AtomicUsize>,
+    peak_connections: AtomicUsize,
+    peak_handshakes: AtomicUsize,
     /// The bound and its most of the run of refusals in hand: none since a
     /// connection was last taken.
     refusing: Mutex<Option<(&'static str, usize)>>,
@@ -84,6 +86,8 @@ impl Counts {
             limits: Mutex::new(limits),
             connections: Arc::default(),
             handshakes: Arc::default(),
+            peak_connections: AtomicUsize::default(),
+            peak_handshakes: AtomicUsize::default(),
             refusing: Mutex::default(),
         }
     }
@@ -99,6 +103,19 @@ impl Counts {
         *self.limits.locked()
     }
 
+    /// Highest concurrent use of either listener bound since the previous publication.
+    #[must_use]
+    pub fn peak_share(&self) -> f64 {
+        let limits = self.limits();
+        let share = |current: &AtomicUsize, peak: &AtomicUsize, most: usize| {
+            let held = current.load(Ordering::SeqCst);
+            let high = peak.swap(held, Ordering::SeqCst).max(held);
+            high.min(most) as f64 / most.max(1) as f64
+        };
+        share(&self.connections, &self.peak_connections, limits.connections)
+            .max(share(&self.handshakes, &self.peak_handshakes, limits.handshakes))
+    }
+
     /// A connection just accepted, with its handshake, taken within the
     /// limits.
     ///
@@ -110,6 +127,8 @@ impl Counts {
         let connection = self.connection(limits.connections)?;
         let handshake = Counted::begun(&self.handshakes, limits.handshakes)
             .ok_or_else(|| self.refused("handshakes", limits.handshakes))?;
+        self.peak_handshakes
+            .fetch_max(self.handshakes.load(Ordering::SeqCst), Ordering::SeqCst);
         *self.refusing.locked() = None;
         Ok(Taken {
             connection,
@@ -142,7 +161,11 @@ impl Counts {
     }
 
     fn connection(&self, most: usize) -> Result<Counted, Refused> {
-        Counted::begun(&self.connections, most).ok_or_else(|| self.refused("connections", most))
+        let held = Counted::begun(&self.connections, most)
+            .ok_or_else(|| self.refused("connections", most))?;
+        self.peak_connections
+            .fetch_max(self.connections.load(Ordering::SeqCst), Ordering::SeqCst);
+        Ok(held)
     }
 
     fn refused(&self, bound: &'static str, most: usize) -> Refused {
@@ -166,6 +189,18 @@ mod tests {
             handshakes,
             handshake_within: Duration::from_secs(1),
         }
+    }
+
+    #[test]
+    fn a_short_handshake_and_a_held_connection_have_distinct_bounds() {
+        let counts = Counts::new(limits(8, 2));
+        let taken = counts.take().expect("within both limits");
+        drop(taken.handshake);
+        assert_eq!(counts.peak_share(), 0.5);
+        assert_eq!(counts.peak_share(), 0.125);
+        drop(taken.connection);
+        assert_eq!(counts.peak_share(), 0.125);
+        assert_eq!(counts.peak_share(), 0.0);
     }
 
     #[test]
