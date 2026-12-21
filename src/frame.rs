@@ -18,6 +18,22 @@ use crate::{MAX_BODY, NetError};
 /// What a refusal says carries a frame.
 const CARRIER: &str = "Xmip carries in one frame";
 
+/// The same checked length prefix for a frame assembled from borrowed slices.
+/// The caller writes exactly `length` bytes before starting another frame.
+///
+/// # Errors
+///
+/// Refuses a length above the frame ceiling or outside the wire representation.
+pub fn prefix(length: usize) -> Result<[u8; 4], NetError> {
+    within(length, MAX_BODY, CARRIER)?;
+    let length = u32::try_from(length).map_err(|_size| {
+        NetError::new(format!(
+            "{length} bytes is over the four bytes a frame's length is written in"
+        ))
+    })?;
+    Ok(length.to_be_bytes())
+}
+
 /// Write `bytes` as one frame and flush it.
 ///
 /// # Errors
@@ -39,16 +55,7 @@ pub fn write(connection: &mut impl Write, bytes: &[u8]) -> Result<(), NetError> 
 ///
 /// Where `bytes` are over [`MAX_BODY`].
 pub fn append(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), NetError> {
-    within(bytes.len(), MAX_BODY, CARRIER)?;
-    // Under the ceiling, the length fits the four bytes that write it; a
-    // length that does not is refused, never written as another.
-    let Ok(length) = u32::try_from(bytes.len()) else {
-        return Err(NetError::new(format!(
-            "{} bytes is over the four bytes a frame's length is written in",
-            bytes.len()
-        )));
-    };
-    out.extend_from_slice(&length.to_be_bytes());
+    out.extend_from_slice(&prefix(bytes.len())?);
     out.extend_from_slice(bytes);
     Ok(())
 }

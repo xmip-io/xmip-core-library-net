@@ -105,6 +105,10 @@ impl Counts {
 
     /// Highest concurrent use of either listener bound since the previous publication.
     #[must_use]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "only the displayed peak rounds counts above 2^53. Admission uses integer limits"
+    )]
     pub fn peak_share(&self) -> f64 {
         let limits = self.limits();
         let share = |current: &AtomicUsize, peak: &AtomicUsize, most: usize| {
@@ -112,8 +116,16 @@ impl Counts {
             let high = peak.swap(held, Ordering::SeqCst).max(held);
             high.min(most) as f64 / most.max(1) as f64
         };
-        share(&self.connections, &self.peak_connections, limits.connections)
-            .max(share(&self.handshakes, &self.peak_handshakes, limits.handshakes))
+        share(
+            &self.connections,
+            &self.peak_connections,
+            limits.connections,
+        )
+        .max(share(
+            &self.handshakes,
+            &self.peak_handshakes,
+            limits.handshakes,
+        ))
     }
 
     /// A connection just accepted, with its handshake, taken within the
