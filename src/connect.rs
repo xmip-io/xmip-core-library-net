@@ -118,7 +118,7 @@ fn connect_by(
     let deadline = timeout.and_then(|within| Instant::now().checked_add(within));
     let mut last = None;
     for address in &addresses {
-        let Some(attempt) = attempt(address, deadline, retransmission) else {
+        let Some(attempt) = platform::attempt(address, deadline, retransmission) else {
             break;
         };
         match attempt {
@@ -150,55 +150,9 @@ fn left(deadline: Instant) -> Option<Duration> {
         .filter(|left| !left.is_zero())
 }
 
-cfg_select! {
-    windows => {
-        /// `address` tried, a SYN sent again after each wait nobody answered
-        /// while the deadline has not passed, each one a socket of its own,
-        /// given up at the deadline: `None` where the deadline passed before
-        /// the first.
-        fn attempt(
-            address: &SocketAddr,
-            deadline: Option<Instant>,
-            retransmission: Retransmission,
-        ) -> Option<io::Result<TcpStream>> {
-            let mut tried = None;
-            for wait in retransmission.waits() {
-                let within = match deadline {
-                    None => None,
-                    Some(deadline) => match left(deadline) {
-                        Some(left) => Some(left),
-                        None => break,
-                    },
-                };
-                let attempt = crate::system::connect::attempt(address, wait, within);
-                let unanswered =
-                    matches!(&attempt, Err(failed) if failed.kind() == io::ErrorKind::TimedOut);
-                tried = Some(attempt);
-                if !unanswered {
-                    break;
-                }
-            }
-            tried
-        }
-    }
-    _ => {
-        /// `address` tried, the system sending its SYN again itself: `None`
-        /// where the deadline passed before it was.
-        fn attempt(
-            address: &SocketAddr,
-            deadline: Option<Instant>,
-            _retransmission: Retransmission,
-        ) -> Option<io::Result<TcpStream>> {
-            match deadline {
-                // bounded: the None arm: unbounded only when the caller asks for it
-                None => Some(TcpStream::connect(address)),
-                Some(deadline) => {
-                    left(deadline).map(|left| TcpStream::connect_timeout(address, left))
-                }
-            }
-        }
-    }
-}
+#[cfg_attr(windows, path = "connect/windows.rs")]
+#[cfg_attr(not(windows), path = "connect/standard.rs")]
+mod platform;
 
 #[cfg(test)]
 mod tests {

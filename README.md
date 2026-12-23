@@ -3,6 +3,16 @@
 Network primitives the capabilities share. What an address means to a gate
 is the gate's; how it is written and read is here.
 
+The local build selects a TCP connector once. All callers share address
+resolution, deadlines and connected stream options. The Windows connector
+asks Winsock to reuse outbound ports across distinct peers when host policy
+allows it. A local address conflict backs off before sending any data.
+The configured initial SYN wait and the remaining caller deadline bound
+the time spent waiting for a free port. A peer refusal stands.
+Xmip leaves the system port range and policy alone. The peer's
+operating system can be unknown. Its address and protocol come from the
+configured Location.
+
 | Item | What it is |
 | --- | --- |
 | `accepting` | A listener's accept, the estate's one. `each` takes each connection in turn until the listener stops, and asks again after an accept that failed — out of handles, a connection reset before it was taken — after a pause that doubles while it keeps failing, 1 ms to 100 ms, never in a loop holding a processor. `Counts` holds what a listener takes at once within its `Limits`: at most `connections`, and of them at most `handshakes` in their handshake, each handshake done within `handshake_within` in all (`tls::bounded`); `take` counts a connection and its handshake, each `Counted` until it is dropped, and refuses one past either bound, saying which and whether it is the first since one was taken, the one a listener tells; `take_connection` counts one that shakes no hands. A listener's bounds and what it tells are its own (the outside review of 2026-11-28, on unbounded accepts; ADR-0031, amendment 2026-12-02). And its stop: `woken` joins its thread once it has heard a knock, asked again for as long as it has not ended, `knock` connects to it, and `wakeable` is the loopback address a knock reaches a listener on every address at. The runtime's operate listener and a web host's secure listener, the Storage node's server and the cluster's sync listener accept through it; they and the ACME challenge listener stop through it. The runtime's local-endpoint tests join their stand-in node's accept through it too: a client gone before the accept began is passed over by it |

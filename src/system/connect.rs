@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use windows_sys::Win32::Networking::WinSock::{
     AF_INET, AF_INET6, IN_ADDR, IN_ADDR_0, IN6_ADDR, IN6_ADDR_0, INVALID_SOCKET, IPPROTO_TCP,
-    LPFN_CONNECTEX, SIO_GET_EXTENSION_FUNCTION_POINTER, SIO_TCP_INITIAL_RTO,
+    LPFN_CONNECTEX, SIO_GET_EXTENSION_FUNCTION_POINTER, SIO_TCP_INITIAL_RTO, SO_REUSE_UNICASTPORT,
     SO_UPDATE_CONNECT_CONTEXT, SOCK_STREAM, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_IN6_0,
     SOCKET, SOCKET_ERROR, SOL_SOCKET, TCP_FAIL_CONNECT_ON_ICMP_ERROR,
     TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS, TCP_INITIAL_RTO_PARAMETERS, WSA_FLAG_NO_HANDLE_INHERIT,
@@ -73,7 +73,7 @@ pub(crate) fn attempt(
         drop(stream);
         return TcpStream::connect_timeout(address, within.map_or(wait, |within| within.min(wait)));
     };
-    ended_on_unreachable(socket);
+    configure_outbound(socket);
     Name::unspecified(address).bind(socket)?;
     let name = Name::of(address);
     let event = Event::new()?;
@@ -204,20 +204,20 @@ fn answered_once(socket: SOCKET, wait: Duration) -> bool {
 /// `socket`'s connect ended by an ICMP error saying the host is unreachable,
 /// as Linux ends one, where Windows otherwise waits out its retransmissions;
 /// Windows 10 2004 and later. Where it is refused, the wait stands.
-fn ended_on_unreachable(socket: SOCKET) {
+fn configure_outbound(socket: SOCKET) -> bool {
+    enable(socket, IPPROTO_TCP, TCP_FAIL_CONNECT_ON_ICMP_ERROR);
+    // ConnectEx needs a bind before it knows the destination. Let Winsock
+    // reuse an outbound port across distinct peers when host policy allows.
+    // Older providers keep their normal allocation if they decline the hint.
+    enable(socket, SOL_SOCKET, SO_REUSE_UNICASTPORT)
+}
+
+fn enable(socket: SOCKET, level: i32, option: i32) -> bool {
     let on: u32 = 1;
     let size = i32::try_from(size_of::<u32>()).unwrap_or(i32::MAX);
     // SAFETY: `on` is the DWORD the option reads, alive for the call, its
     // size given.
-    unsafe {
-        setsockopt(
-            socket,
-            IPPROTO_TCP,
-            TCP_FAIL_CONNECT_ON_ICMP_ERROR,
-            (&raw const on).cast(),
-            size,
-        )
-    };
+    unsafe { setsockopt(socket, level, option, (&raw const on).cast(), size) == 0 }
 }
 
 /// `socket`, connected by `ConnectEx`, made a connected socket as every
@@ -338,21 +338,14 @@ mod tests {
 
     /// Whether `socket`'s connect is set to end on an unreachable host:
     /// read before it connects, as Windows says it only until then.
-    fn ends_on_unreachable(socket: SOCKET) -> bool {
+    fn enabled(socket: SOCKET, level: i32, option: i32) -> bool {
         use windows_sys::Win32::Networking::WinSock::getsockopt;
         let mut on: u32 = 0;
         let mut size = i32::try_from(size_of::<u32>()).expect("the value should fit");
         // SAFETY: `on` and `size` are writable and outlive the call, `size`
         // saying how much `on` holds; Windows writes one byte of it.
-        let read = unsafe {
-            getsockopt(
-                socket,
-                IPPROTO_TCP,
-                TCP_FAIL_CONNECT_ON_ICMP_ERROR,
-                (&raw mut on).cast(),
-                &raw mut size,
-            )
-        };
+        let read =
+            unsafe { getsockopt(socket, level, option, (&raw mut on).cast(), &raw mut size) };
         read == 0 && on != 0
     }
 
@@ -366,9 +359,14 @@ mod tests {
         let address = crate::fixture::unheld();
         let (_stream, socket) = made(&address).expect("it should be made");
         assert_matches!(connect_ex(socket), Some(_), "ConnectEx given");
-        assert!(!ends_on_unreachable(socket), "off until it is set");
-        ended_on_unreachable(socket);
-        assert!(ends_on_unreachable(socket));
+        assert!(
+            !enabled(socket, IPPROTO_TCP, TCP_FAIL_CONNECT_ON_ICMP_ERROR),
+            "off until it is set"
+        );
+        // The provider accepts the hint even when system policy has no
+        // auto-reuse range, in which case getsockopt reports it disabled.
+        assert!(configure_outbound(socket));
+        assert!(enabled(socket, IPPROTO_TCP, TCP_FAIL_CONNECT_ON_ICMP_ERROR));
         for wait in [Duration::ZERO, Duration::from_secs(1), Duration::MAX] {
             assert!(answered_once(socket, wait), "{wait:?}");
         }
