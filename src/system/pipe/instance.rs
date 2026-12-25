@@ -187,3 +187,48 @@ pub(crate) fn client_process(pipe: &OwnedHandle) -> std::io::Result<u32> {
     }
     Ok(process)
 }
+
+/// Check the owner on the connected handle itself before writing an Operations
+/// request. A name lookup or a process ID can race a replacement server.
+pub(crate) fn trusted_owner(pipe: &OwnedHandle, caller: &[u32]) -> std::io::Result<()> {
+    use windows_sys::Win32::Security::{
+        Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT},
+        EqualSid, IsWellKnownSid, OWNER_SECURITY_INFORMATION, WinBuiltinAdministratorsSid,
+        WinLocalSystemSid,
+    };
+    let mut owner = std::ptr::null_mut();
+    let mut descriptor = std::ptr::null_mut();
+    // SAFETY: the connected pipe remains open. Windows returns a descriptor
+    // and a borrowed owner pointer, valid until Descriptor frees it.
+    let status = unsafe {
+        GetSecurityInfo(
+            handle_of(pipe),
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &raw mut owner,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &raw mut descriptor,
+        )
+    };
+    if status != 0 {
+        return Err(std::io::Error::from_raw_os_error(status.cast_signed()));
+    }
+    let _owned = Descriptor(descriptor);
+    // SAFETY: caller is the complete SID obtained from the process token.
+    // These functions only compare SIDs and never modify either buffer.
+    if !owner.is_null()
+        && unsafe {
+            EqualSid(owner, caller.as_ptr().cast_mut().cast()) != 0
+                || IsWellKnownSid(owner, WinLocalSystemSid) != 0
+                || IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0
+        }
+    {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "untrusted Operations pipe owner",
+    ))
+}

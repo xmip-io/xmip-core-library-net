@@ -194,6 +194,16 @@ impl fmt::Debug for Stream {
 }
 
 impl Stream {
+    /// Verify the operating system owner before sending local Operations data.
+    /// # Errors
+    /// The caller cannot identify the owner or the owner is untrusted.
+    pub fn verify_operations_owner(&self) -> std::io::Result<()> {
+        let caller = account::running_as().map_err(|why| std::io::Error::other(why.message))?;
+        instance::trusted_owner(&self.pipe, &caller)
+    }
+}
+
+impl Stream {
     fn new(pipe: OwnedHandle, event: Event, made: bool) -> Self {
         let handle = pipe.as_raw_handle() as usize;
         Self {

@@ -185,6 +185,9 @@ mod tests {
         let client = std::thread::spawn(move || {
             let mut stream = connect(&path, Some(Duration::from_secs(5)))
                 .expect("the connection should be made");
+            stream
+                .verify_operations_owner()
+                .expect("current test account");
             assert_matches!(stream.lent(), Err(_), "the client's end has no client");
             stream.write_all(b"x").expect("the write should succeed");
             let mut back = [0u8; 1];
