@@ -27,7 +27,7 @@ serde_json = { version = "1", optional = true }
 # SYN sent once and its refusal answered at once (`system/connect.rs`;
 # ADR-0044, amendment 2026-11-14).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_IO", "Win32_System_Pipes", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_Services", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
 
 # On Unix the transport's pipe is a FIFO, which the standard library does
 # not make; `nix` makes it with a safe call.

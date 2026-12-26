@@ -59,6 +59,15 @@ impl<'a> BoxedClient<'a> {
         self.0.send(request)
     }
 
+    /// As [`Client::ping`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::ping`].
+    pub fn ping(&mut self) -> Result<(), NetError> {
+        self.0.ping()
+    }
+
     /// As [`Client::close`].
     pub fn close(self) {
         self.0.close();

@@ -190,12 +190,16 @@ pub(crate) fn client_process(pipe: &OwnedHandle) -> std::io::Result<u32> {
 
 /// Check the owner on the connected handle itself before writing an Operations
 /// request. A name lookup or a process ID can race a replacement server.
-pub(crate) fn trusted_owner(pipe: &OwnedHandle, caller: &[u32]) -> std::io::Result<()> {
-    use windows_sys::Win32::Security::{
-        Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT},
-        EqualSid, IsWellKnownSid, OWNER_SECURITY_INFORMATION, WinBuiltinAdministratorsSid,
-        WinLocalSystemSid,
-    };
+/// The owner is `caller`, the system, the administrators, or the account the
+/// service `service` is installed under (`service::account`): the node's
+/// own, and no other service's.
+pub(crate) fn trusted_owner(
+    pipe: &OwnedHandle,
+    caller: &[u32],
+    service: &str,
+) -> std::io::Result<()> {
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
+    use windows_sys::Win32::Security::OWNER_SECURITY_INFORMATION;
     let mut owner = std::ptr::null_mut();
     let mut descriptor = std::ptr::null_mut();
     // SAFETY: the connected pipe remains open. Windows returns a descriptor
@@ -216,19 +220,78 @@ pub(crate) fn trusted_owner(pipe: &OwnedHandle, caller: &[u32]) -> std::io::Resu
         return Err(std::io::Error::from_raw_os_error(status.cast_signed()));
     }
     let _owned = Descriptor(descriptor);
-    // SAFETY: caller is the complete SID obtained from the process token.
-    // These functions only compare SIDs and never modify either buffer.
-    if !owner.is_null()
-        && unsafe {
-            EqualSid(owner, caller.as_ptr().cast_mut().cast()) != 0
-                || IsWellKnownSid(owner, WinLocalSystemSid) != 0
-                || IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0
-        }
-    {
+    // SAFETY: `owner` is null or the identifier Windows wrote within the
+    // descriptor, which outlives the call.
+    if unsafe { trusts(owner, caller, || super::service::account(service)) } {
         return Ok(());
     }
     Err(std::io::Error::new(
         std::io::ErrorKind::PermissionDenied,
         "untrusted Operations pipe owner",
     ))
+}
+
+/// Whether `owner` is `caller`, the system, the administrators, or what
+/// `installed` answers, the node's service account: asked only where the
+/// owner is none of the others.
+///
+/// # Safety
+///
+/// `owner` is null or points at a security identifier alive for the call.
+unsafe fn trusts(
+    owner: windows_sys::Win32::Security::PSID,
+    caller: &[u32],
+    installed: impl FnOnce() -> Option<Vec<u32>>,
+) -> bool {
+    use windows_sys::Win32::Security::{
+        EqualSid, IsWellKnownSid, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    };
+    if owner.is_null() {
+        return false;
+    }
+    let is = |account: &[u32]| {
+        // SAFETY: both are whole identifiers, compared and never modified.
+        unsafe { EqualSid(owner, account.as_ptr().cast_mut().cast()) != 0 }
+    };
+    let known = |kind| {
+        // SAFETY: `owner` is a whole identifier per the contract.
+        unsafe { IsWellKnownSid(owner, kind) != 0 }
+    };
+    is(caller)
+        || known(WinLocalSystemSid)
+        || known(WinBuiltinAdministratorsSid)
+        || installed().is_some_and(|account| is(&account))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::system::pipe::account::{account_identifier, running_as};
+
+    fn trusted(owner: &str, installed: Option<&str>) -> bool {
+        let named =
+            |name: &str| account_identifier(name).expect("Windows' own account should be known");
+        let owner = named(owner);
+        let caller = running_as().expect("this process's account should be known");
+        // SAFETY: `owner` is a whole identifier, alive for the call.
+        unsafe {
+            trusts(owner.as_ptr().cast_mut().cast(), &caller, || {
+                installed.map(named)
+            })
+        }
+    }
+
+    #[test]
+    fn the_account_the_node_is_installed_under_is_trusted_and_no_other_service_s() {
+        // Two virtual accounts every Windows has: a node's own is one more.
+        let (node, other) = ("NT SERVICE\\EventLog", "NT SERVICE\\Dnscache");
+
+        assert!(trusted(node, Some(node)), "the node's own account");
+        assert!(!trusted(other, Some(node)), "another service's pipe");
+        assert!(!trusted(node, None), "no service of that name installed");
+        assert!(trusted("NT AUTHORITY\\SYSTEM", None));
+        assert!(trusted("BUILTIN\\Administrators", None));
+        assert!(!trusted("NT AUTHORITY\\LOCAL SERVICE", None));
+        assert!(!trusted("BUILTIN\\Users", None));
+    }
 }

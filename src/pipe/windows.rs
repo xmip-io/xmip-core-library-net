@@ -194,12 +194,16 @@ impl fmt::Debug for Stream {
 }
 
 impl Stream {
-    /// Verify the operating system owner before sending local Operations data.
+    /// Verify the operating system owner before sending local Operations
+    /// data: this process's account, the system, the administrators, or the
+    /// account the service `service`, the node reached, is installed under.
+    ///
     /// # Errors
+    ///
     /// The caller cannot identify the owner or the owner is untrusted.
-    pub fn verify_operations_owner(&self) -> std::io::Result<()> {
+    pub fn verify_operations_owner(&self, service: &str) -> std::io::Result<()> {
         let caller = account::running_as().map_err(|why| std::io::Error::other(why.message))?;
-        instance::trusted_owner(&self.pipe, &caller)
+        instance::trusted_owner(&self.pipe, &caller, service)
     }
 }
 

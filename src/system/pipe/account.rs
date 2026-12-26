@@ -171,14 +171,12 @@ pub(crate) fn account_name(sid: &[u32]) -> Result<String, NetError> {
     })
 }
 
-/// The security identifier of the account or group called `name`, as SDDL
-/// writes one: `S-1-5-32-545`.
+/// The security identifier of the account or group called `name`.
 ///
 /// # Errors
 ///
 /// Where Windows knows no account or group by that name, in words.
-pub(crate) fn account_sid(name: &str) -> Result<String, NetError> {
-    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+pub(crate) fn account_identifier(name: &str) -> Result<Vec<u32>, NetError> {
     use windows_sys::Win32::Security::LookupAccountNameW;
     let wide = codec::wide::encode(name)?;
     let (mut sid_size, mut domain_size, mut kind) = (0u32, 0u32, 0i32);
@@ -214,29 +212,54 @@ pub(crate) fn account_sid(name: &str) -> Result<String, NetError> {
             std::io::Error::last_os_error()
         )));
     }
+    Ok(sid)
+}
+
+/// The security identifier of the account or group called `name`, as SDDL
+/// writes one: `S-1-5-32-545`.
+///
+/// # Errors
+///
+/// Where Windows knows no account or group by that name, in words.
+pub(crate) fn account_sid(name: &str) -> Result<String, NetError> {
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    let mut sid = account_identifier(name)?;
     let mut text: windows_sys::core::PWSTR = std::ptr::null_mut();
     // SAFETY: `sid` holds the identifier Windows wrote; `text` receives a
     // string Windows allocates, freed below.
     if unsafe { ConvertSidToStringSidW(sid.as_mut_ptr().cast(), &raw mut text) } == 0 {
         return Err(unknown("the identifier has no text"));
     }
+    // SAFETY: Windows wrote a NUL-terminated string at `text`, alive until
+    // it is freed below.
+    let written = unsafe { text_at(text) };
+    // SAFETY: allocated by ConvertSidToStringSidW, freed once.
+    unsafe { LocalFree(text.cast()) };
+    written.ok_or_else(|| NetError::new("Windows wrote no identifier"))
+}
+
+/// The text at `text`, up to its NUL; `None` for a null pointer.
+///
+/// # Safety
+///
+/// `text` is null or points at characters ending in NUL, readable for the
+/// length of the call.
+pub(crate) unsafe fn text_at(text: *const u16) -> Option<String> {
+    if text.is_null() {
+        return None;
+    }
     let mut length = 0usize;
     loop {
-        // SAFETY: Windows wrote a NUL-terminated string at `text`, alive
-        // until it is freed below; it is read up to its NUL and no further.
+        // SAFETY: per the contract, read up to its NUL and no further.
         let character = unsafe { *text.wrapping_add(length) };
         if character == 0 {
             break;
         }
         length = length.saturating_add(1);
     }
-    // SAFETY: the `length` characters before the NUL, alive until freed
-    // below, and read before then.
+    // SAFETY: the `length` characters before the NUL, per the contract.
     let characters = unsafe { std::slice::from_raw_parts(text, length) };
-    let written = codec::wide::decode_lossy(characters);
-    // SAFETY: allocated by ConvertSidToStringSidW, freed once.
-    unsafe { LocalFree(text.cast()) };
-    Ok(written)
+    Some(codec::wide::decode_lossy(characters))
 }
 
 /// Windows' last error, as a refusal saying `what`.
