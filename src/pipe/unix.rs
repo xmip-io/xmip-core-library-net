@@ -12,7 +12,8 @@
 //! indistinguishable from one that has come and gone. When the deadline
 //! passes, the waiting open is released by opening the other end — the one
 //! thing a blocked open waits for — and closing it, so no thread is left
-//! behind and nothing is handed out without its peer.
+//! behind and nothing is handed out without its peer. Only where the path
+//! no longer opens is the thread left waiting, and the deadline kept.
 
 use std::fs::{File, OpenOptions};
 use std::path::Path;
@@ -142,9 +143,19 @@ fn opened(path: &Path, write: bool, within: Option<Duration>) -> std::io::Result
         Err(RecvTimeoutError::Timeout) => {
             // Blocks only until the opener's own open meets it, which it
             // does whether that open has begun yet or not; the other end
-            // is closed at once.
-            drop(OpenOptions::new().read(write).write(!write).open(path));
-            joined(opener)?;
+            // is closed at once. Where it cannot be opened — the path
+            // removed or its mode changed meanwhile — nothing meets the
+            // opener, so it is left to end when a peer comes or the process
+            // does, and the deadline is answered all the same. Until
+            // 2026-12-27 it was joined and waited for without end (open
+            // problem 560).
+            match OpenOptions::new().read(write).write(!write).open(path) {
+                Ok(met) => {
+                    drop(met);
+                    joined(opener)?;
+                }
+                Err(_) => drop(opener),
+            }
             let peer = if write { "reader" } else { "writer" };
             Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
@@ -168,4 +179,28 @@ fn joined(opener: JoinHandle<()>) -> std::io::Result<()> {
     opener
         .join()
         .map_err(|_| std::io::Error::other("the pipe's opener panicked"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_accept_whose_path_is_removed_while_it_waits_still_times_out() {
+        let within = Duration::from_millis(200);
+        let folder = file::temporary::Folder::new("net-pipe-removed");
+        let path = folder.join("in.pipe");
+        let pipe = Listener::bind(&path, &[]).expect("a FIFO should be made");
+        let (told, ended) = channel();
+        std::thread::spawn(move || {
+            let refused = pipe.accept(Some(within)).map(drop).map_err(|e| e.kind());
+            told.send(refused).expect("the test should still wait");
+        });
+        std::thread::sleep(within / 4);
+        std::fs::remove_file(&path).expect("the path should be removed");
+        let answered = ended
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the accept should answer its deadline");
+        assert_eq!(answered, Err(std::io::ErrorKind::TimedOut));
+    }
 }

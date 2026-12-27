@@ -155,22 +155,41 @@ pub(crate) fn connected(
 
 /// `act` run while this thread stands in for the client of the connected
 /// instance `pipe` — at the level the client lent — and back to itself
-/// after, acted or not.
+/// after, acted or not, a panic in `act` among it.
+///
+/// A thread that cannot be itself again would go on with the client's
+/// rights, so the process ends there, as Microsoft's documentation of
+/// `RevertToSelf` asks. Until 2026-12-27 that failure was ignored (open
+/// problem 561).
 ///
 /// # Errors
 ///
 /// Where Windows lends nothing: a client that sent nothing yet.
 pub(crate) fn impersonating<T>(pipe: &OwnedHandle, act: impl FnOnce() -> T) -> std::io::Result<T> {
-    use windows_sys::Win32::Security::RevertToSelf;
     use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
     // SAFETY: `pipe` is an open server instance.
     if unsafe { ImpersonateNamedPipeClient(handle_of(pipe)) } == 0 {
         return Err(std::io::Error::last_os_error());
     }
-    let acted = act();
-    // SAFETY: the thread impersonates the client since the call above.
-    unsafe { RevertToSelf() };
-    Ok(acted)
+    let _itself_again = core::mem::DropGuard::new((), |()| reverted());
+    Ok(act())
+}
+
+/// This thread itself again, or the process ended, said on standard error,
+/// which a service's host keeps.
+fn reverted() {
+    use std::io::Write as _;
+    use windows_sys::Win32::Security::RevertToSelf;
+    // SAFETY: it takes nothing, and ends this thread's own impersonation.
+    if unsafe { RevertToSelf() } != 0 {
+        return;
+    }
+    let error = std::io::Error::last_os_error();
+    let _said = writeln!(
+        std::io::stderr(),
+        "a thread could not leave its pipe client's identity, so the process ends: {error}"
+    );
+    std::process::abort();
 }
 
 /// The process id of the client connected to the instance `pipe`.
