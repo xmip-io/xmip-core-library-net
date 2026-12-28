@@ -15,7 +15,7 @@
 //! cluster, where no proxy stands, as no firewall does, and call
 //! [`crate::connect`] themselves.
 
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -49,12 +49,17 @@ pub fn reach_by(reach: Option<Arc<dyn Reach>>) {
 /// The far end `target`, `host:port`, reached within `timeout` as the
 /// process's [`Reach`] routes it: through a proxy's tunnel, or directly by
 /// [`crate::connect`], with `timeout` on the connection's reads and writes
-/// either way.
+/// either way. This machine ([`authority::names_loopback`]) is reached directly
+/// and at a loopback address alone, never through a proxy.
 ///
 /// # Errors
 /// [`crate::connect`]'s, or the proxy's: unreachable, or refusing the
 /// tunnel, a refusal keeping the kind `ConnectionRefused`.
 pub fn reach(target: &str, timeout: Option<Duration>) -> Result<TcpStream, NetError> {
+    let read = authority::parse(target);
+    if read.is_ok_and(|(host, _)| authority::names_loopback(host)) {
+        return on_this_machine(target, timeout);
+    }
     let lent = REACHING
         .read()
         .unwrap_or_else(PoisonError::into_inner)
@@ -66,6 +71,18 @@ pub fn reach(target: &str, timeout: Option<Duration>) -> Result<TcpStream, NetEr
         return reached;
     }
     connect(target, timeout)
+}
+
+/// `target`, which names this machine, connected at a loopback address of
+/// it: whatever a hosts file or a name server says `localhost` is, what goes
+/// to it stays here.
+fn on_this_machine(target: &str, timeout: Option<Duration>) -> Result<TcpStream, NetError> {
+    let here: Vec<SocketAddr> = target
+        .to_socket_addrs()
+        .map_err(|failed| NetError::from_io("resolving the peer", &failed))?
+        .filter(|address| address.ip().is_loopback())
+        .collect();
+    connect(&here[..], timeout)
 }
 
 #[cfg(test)]
@@ -128,9 +145,9 @@ mod tests {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         assert_eq!(
-            asked.len(),
-            2,
-            "routed while lent, a portless target never: {asked:?}"
+            asked,
+            [("far.example".to_string(), 443)],
+            "routed while lent, a portless target and this machine never"
         );
     }
 }

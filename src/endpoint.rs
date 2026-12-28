@@ -9,7 +9,7 @@
 //! a technology now declares its [`Schemes`] and this reading maps them,
 //! through the one [`crate::Target`].
 
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{SocketAddr, ToSocketAddrs};
 
 use crate::NetError;
 use crate::authority;
@@ -192,15 +192,10 @@ impl Endpoint {
         format!("{}:{}", authority::bracketed(&self.host), self.port())
     }
 
-    /// Whether the endpoint names this machine: `localhost`, or an address
-    /// in `127.0.0.0/8` or `::1`. A name is never resolved to find out.
+    /// Whether the endpoint names this machine ([`authority::names_loopback`]).
     #[must_use]
     pub fn names_loopback(&self) -> bool {
-        self.host.eq_ignore_ascii_case("localhost")
-            || self
-                .host
-                .parse::<IpAddr>()
-                .is_ok_and(|address| address.is_loopback())
+        authority::names_loopback(&self.host)
     }
 
     /// The addresses the host resolves to.
@@ -273,6 +268,8 @@ mod tests {
         assert!(loopback("http://[::1]:8181"));
         assert!(!loopback("http://opa.example:8181"));
         assert!(!loopback("http://10.0.0.5:8181"));
+        assert!(!loopback("http://localhost.example"), "a name of its own");
+        assert!(!loopback("http://127.0.0.1.example"));
     }
 
     #[test]

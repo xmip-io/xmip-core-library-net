@@ -8,6 +8,8 @@
 //! IPv6 host inside its brackets and the other stripping brackets it never
 //! checked were closed.
 
+use std::net::IpAddr;
+
 use crate::NetError;
 
 /// The host and the port text, brackets taken off an IPv6 literal.
@@ -84,6 +86,18 @@ pub fn bracketed(host: &str) -> String {
     } else {
         host.to_string()
     }
+}
+
+/// Whether `host`, without a port or brackets, names this machine:
+/// `localhost`, or an address in `127.0.0.0/8` or `::1`. A name is never
+/// resolved to find out: [`crate::reach`] connects one that says yes to a
+/// loopback address or not at all, so the answer is the peer's too.
+#[must_use]
+pub fn names_loopback(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
 }
 
 #[cfg(test)]
