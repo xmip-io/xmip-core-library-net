@@ -113,12 +113,16 @@ impl<S: Read + Write> Connection<S> {
     }
 
     /// A `DATA`, taken from the connection's window: what its stream holds
-    /// is given back as the application takes it, and the rest at once.
+    /// is given back as the application takes it, and the rest at once;
+    /// and room made where bodies still arriving have shut the window.
     fn data(&mut self, frame: &Frame) -> Result<(), Breach> {
         let length = frame.payload.len();
         self.receive.take(length)?;
         match self.keep(frame) {
-            Ok(held) => self.taken(length.saturating_sub(held)).map_err(lost),
+            Ok(held) => {
+                self.taken(length.saturating_sub(held)).map_err(lost)?;
+                self.make_room().map_err(lost)
+            }
             Err(Breach::Stream(id, violation)) => {
                 self.taken(length).map_err(lost)?;
                 Err(Breach::Stream(id, violation))

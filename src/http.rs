@@ -76,10 +76,11 @@ pub fn exchange<S: Read + Write>(mut stream: S, request: &Request) -> Result<Res
 /// for its life, so what it read past one answer is the next one's; and
 /// say whether the connection can carry another: the request says no
 /// `Connection: close` — HTTP/1.1 keeps a connection unless one side says
-/// otherwise — and the connection is spent where the answer closes it, was
-/// framed by the connection's end, or switched it to another protocol
-/// (`101`). Until 2026-11-22 each answer was read through a reader of its
-/// own, dropped with whatever it had read past that answer.
+/// otherwise, HTTP/1.0 only where the answer says `keep-alive` — and the
+/// connection is spent where the answer closes it, was framed by the
+/// connection's end, or switched it to another protocol (`101`). Until
+/// 2026-11-22 each answer was read through a reader of its own, dropped with
+/// whatever it had read past that answer.
 ///
 /// # Errors
 ///
@@ -90,12 +91,7 @@ pub fn exchange_kept<S: Read + Write, E: From<NetError>>(
     body: Streamed<'_, E>,
 ) -> Result<(Response, bool), E> {
     write(connection.get_mut(), request, body, false)?;
-    let (answer, framing) = read_answer(connection)?;
-    let closed = answer
-        .header_value("connection")
-        .is_some_and(|said| said.eq_ignore_ascii_case("close"));
-    let spent = closed || answer.status == 101 || framing == Framing::ToEnd;
-    Ok((answer, !spent))
+    Ok(read_answer(connection)?)
 }
 
 /// Write `request`, flushed: its request line, its headers, the length its
@@ -183,15 +179,15 @@ pub fn read_response(reader: &mut impl BufRead) -> Result<Response, NetError> {
 /// never ends them.
 const MAX_INTERIM: usize = 16;
 
-/// The final answer, as [`read_response`] reads it, and how its body was
-/// framed.
-fn read_answer(reader: &mut impl BufRead) -> Result<(Response, Framing), NetError> {
+/// The final answer, as [`read_response`] reads it, and whether the
+/// connection it came on can carry another ([`exchange_kept`]).
+fn read_answer(reader: &mut impl BufRead) -> Result<(Response, bool), NetError> {
     for _ in 0..=MAX_INTERIM {
         let head = read_head(reader)?;
         let (line, rest) = head
             .split_first()
             .ok_or_else(|| NetError::new("the connection closed before an answer"))?;
-        let (status, reason) = status_line(line)?;
+        let (persistent, status, reason) = status_line(line)?;
         let headers = fields(rest)?;
         if (100..200).contains(&status) && status != 101 {
             continue;
@@ -201,6 +197,10 @@ fn read_answer(reader: &mut impl BufRead) -> Result<(Response, Framing), NetErro
         } else {
             body::framing(&headers, true)?
         };
+        let kept = status != 101
+            && framing != Framing::ToEnd
+            && !says(&headers, "close")
+            && (persistent || says(&headers, "keep-alive"));
         let (body, trailer) = body::read(reader, framing)?;
         let answer = Response {
             status,
@@ -209,24 +209,27 @@ fn read_answer(reader: &mut impl BufRead) -> Result<(Response, Framing), NetErro
             body,
             trailers: fields(&trailer)?,
         };
-        return Ok((answer, framing));
+        return Ok((answer, kept));
     }
     Err(NetError::new("more interim answers than Xmip will read"))
 }
 
-/// The status a status line says, and its phrase.
-fn status_line(line: &str) -> Result<(u16, &str), NetError> {
+/// Whether the version a status line says keeps its connection unless told
+/// otherwise, as every HTTP/1.x but 1.0 does (RFC 9112 section 9.3); the
+/// status, and its phrase.
+fn status_line(line: &str) -> Result<(bool, u16, &str), NetError> {
     let not_http = || NetError::new(format!("what came back is not an HTTP answer: {line}"));
     let mut words = line
         .strip_prefix("HTTP/1.")
         .ok_or_else(not_http)?
         .splitn(3, ' ');
+    let minor = words.next().ok_or_else(not_http)?;
     let status = words
-        .nth(1)
+        .next()
         .filter(|code| code.len() == 3)
         .and_then(|code| code.parse::<u16>().ok())
         .ok_or_else(not_http)?;
-    Ok((status, words.next().unwrap_or_default()))
+    Ok((minor != "0", status, words.next().unwrap_or_default()))
 }
 
 /// The answering side: one request off a connection, or `None` where the
@@ -345,6 +348,17 @@ pub const fn reason(status: u16) -> &'static str {
         503 => "Service Unavailable",
         _ => "Status",
     }
+}
+
+/// Whether `headers` say `option` of their connection: `Connection` is a
+/// list of tokens in any case, over every field of the name (RFC 9110
+/// section 7.6.1).
+fn says(headers: &[(String, String)], option: &str) -> bool {
+    headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("connection"))
+        .flat_map(|(_, value)| value.split(','))
+        .any(|said| said.trim_matches([' ', '\t']).eq_ignore_ascii_case(option))
 }
 
 /// One header's value, however the peer capitalized it.
@@ -621,7 +635,7 @@ mod tests {
     #[test]
     fn a_kept_exchange_says_no_close_and_knows_when_the_connection_is_spent() {
         let request = Request::new("GET", "/").header("Host", "example");
-        let cases: [(&[u8], bool); 6] = [
+        let cases: [(&[u8], bool); 12] = [
             (b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", true),
             (b"HTTP/1.1 204 No Content\r\n\r\n", true),
             (b"HTTP/1.1 101 Switching Protocols\r\n\r\n", false),
@@ -634,6 +648,28 @@ mod tests {
                 false,
             ),
             (b"HTTP/1.1 200 OK\r\n\r\nto the end", false),
+            (
+                b"HTTP/1.1 204 No Content\r\nConnection: keep-alive, close\r\n\r\n",
+                false,
+            ),
+            (
+                b"HTTP/1.1 204 No Content\r\nConnection: x\r\n\
+                  connection: x ,\tCLOSE\r\n\r\n",
+                false,
+            ),
+            (
+                b"HTTP/1.1 204 No Content\r\nConnection: closed, x-close\r\n\r\n",
+                true,
+            ),
+            (b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok", false),
+            (
+                b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\nConnection: Keep-Alive\r\n\r\nok",
+                true,
+            ),
+            (
+                b"HTTP/1.0 204 No Content\r\nConnection: keep-alive, close\r\n\r\n",
+                false,
+            ),
         ];
         for (answer, reusable) in cases {
             let mut connection = BufReader::new(wire(answer));
@@ -644,6 +680,16 @@ mod tests {
                 .expect("the bytes should be text");
             assert!(!written.contains("Connection:"), "{written}");
         }
+    }
+
+    #[test]
+    fn a_message_cut_inside_its_head_is_never_read_as_whole() {
+        let request = b"POST /orders HTTP/1.1\r\nHost: x\r\n";
+        let cut = read_request(&mut &request[..]).expect_err("a cut request");
+        assert_eq!(cut.io, Some(std::io::ErrorKind::UnexpectedEof));
+        let cut = answer(b"HTTP/1.1 200 OK\r\n").expect_err("a cut answer");
+        assert_eq!(cut.io, Some(std::io::ErrorKind::UnexpectedEof));
+        assert_matches!(read_request(&mut &b""[..]), Ok(None), "nothing sent");
     }
 
     #[test]

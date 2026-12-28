@@ -123,7 +123,6 @@ pub(super) fn read(
 /// ([`super::chunk::size`]), each chunk's data followed by its CRLF.
 fn unchunk(reader: &mut impl BufRead) -> Result<(Vec<u8>, Vec<String>), NetError> {
     let broken = || NetError::new("a chunked body is broken");
-    let read = |failed: std::io::Error| NetError::from_io("reading a chunk", &failed);
     let mut whole = Vec::new();
 
     loop {
@@ -134,14 +133,12 @@ fn unchunk(reader: &mut impl BufRead) -> Result<(Vec<u8>, Vec<String>), NetError
             return Ok((whole, read_head(reader)?));
         }
 
-        let start = whole.len();
-        let end = start.saturating_add(size);
-        within(end)?;
-        whole.resize(end, 0);
-        let unread = whole.get_mut(start..).unwrap_or_default();
-        reader.read_exact(unread).map_err(read)?;
+        within(whole.len().saturating_add(size))?;
+        read::exact_onto(&mut whole, reader, size, "a chunk")?;
         let mut end = [0u8; 2];
-        reader.read_exact(&mut end).map_err(read)?;
+        reader
+            .read_exact(&mut end)
+            .map_err(|failed| NetError::from_io("reading a chunk", &failed))?;
         if &end != b"\r\n" {
             return Err(broken());
         }
@@ -158,6 +155,7 @@ fn within(length: usize) -> Result<(), NetError> {
 mod tests {
     use crate::http::{read_request, read_response};
     use std::assert_matches;
+    use std::io::{BufReader, Read};
 
     /// Heads two readers can frame apart: an intermediary reading one way
     /// and this reader another would leave a request smuggled into the
@@ -202,6 +200,34 @@ mod tests {
             let read = read_request(&mut request.as_bytes());
             assert_matches!(read, Ok(Some(ref first)) if first.body == b"abc", "{fields:?}");
         }
+    }
+
+    /// Gives `sent`, then ends, and keeps the most asked of it at once.
+    struct Asked<'a> {
+        sent: &'a [u8],
+        most: usize,
+    }
+
+    impl Read for Asked<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.most = self.most.max(buf.len());
+            self.sent.read(buf)
+        }
+    }
+
+    #[test]
+    fn a_chunk_is_held_as_it_arrives_and_never_to_the_length_its_size_line_claims() {
+        // 64 MiB claimed, five bytes sent: read past the head's buffer, the
+        // chunk is asked for a piece at a time, so no more is ever held.
+        let head = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4000000\r\nhello";
+        let mut asked = Asked {
+            sent: head,
+            most: 0,
+        };
+        let refused = read_request(&mut BufReader::with_capacity(16, &mut asked))
+            .expect_err("a cut chunk should be refused");
+        assert_eq!(refused.io, Some(std::io::ErrorKind::UnexpectedEof));
+        assert!(asked.most <= crate::read::CHUNK, "{} asked for", asked.most);
     }
 
     /// Open problem 99, 2026-12-05: a size line ended at a bare LF, and an

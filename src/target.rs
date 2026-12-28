@@ -64,7 +64,7 @@ impl<'a> Target<'a> {
         let (scheme, rest) = text
             .split_once("://")
             .filter(|(scheme, _)| is_scheme(scheme))
-            .ok_or_else(|| NetError::new(format!("'{text}' is not scheme://…")))?;
+            .ok_or_else(|| NetError::new(format!("'{}' is not scheme://…", without_user(text))))?;
         Ok(Self::split(text, scheme, rest))
     }
 
@@ -179,8 +179,18 @@ impl<'a> Target<'a> {
     /// An authority [`authority::parse`] refuses: no host, an unclosed
     /// bracket, a port that is not one.
     pub fn host_and_port(&self) -> Result<(&'a str, Option<u16>), NetError> {
-        authority::parse(self.authority)
-            .map_err(|refused| NetError::new(format!("'{}': {refused}", self.text)))
+        authority::parse(self.authority).map_err(|refused| {
+            let named = without_user(self.text);
+            let after = self.text.get(self.root.len()..).unwrap_or_default();
+            if after.contains('@') {
+                // What reads as the authority may be the start of a password.
+                return NetError::new(format!(
+                    "'{named}' names no host and port that can be read; a '/', '?' or '#' in \
+                     user information is written percent-encoded"
+                ));
+            }
+            NetError::new(format!("'{named}': {refused}"))
+        })
     }
 
     /// The user name the authority carries before `@`, decoded.
@@ -218,7 +228,7 @@ impl<'a> Target<'a> {
         if segments.contains(&"") {
             return Err(NetError::new(format!(
                 "'{}' has an empty path segment",
-                self.text
+                without_user(self.text)
             )));
         }
         Ok(segments)
@@ -268,6 +278,20 @@ impl<'a> Target<'a> {
     #[must_use]
     pub const fn after_scheme(&self) -> &'a str {
         self.rest
+    }
+}
+
+/// `text` as a refusal quotes it: without its user information, a password
+/// among it. Everything up to the last `@` is left out, since a password
+/// written with a `/`, a `?` or a `#` of its own ends the authority early,
+/// and this text may be one no reading fits.
+fn without_user(text: &str) -> String {
+    let Some((before, after)) = text.rsplit_once('@') else {
+        return text.to_string();
+    };
+    match before.split_once("://") {
+        Some((scheme, _)) if is_scheme(scheme) => format!("{scheme}://{after}"),
+        _ => after.to_string(),
     }
 }
 
@@ -382,6 +406,26 @@ mod tests {
             (Some("only"), None)
         );
         assert_eq!(read("amqp://broker").user(), None);
+    }
+
+    #[test]
+    fn a_refused_target_is_quoted_without_its_user_information() {
+        let host = |text| read(text).host_and_port().map(|_| ()).expect_err(text);
+        let refused = [
+            Target::parse("guest:hunter2@broker:5672/x").expect_err("no scheme"),
+            Target::parse("a b://guest:hunter2@broker/x").expect_err("no scheme"),
+            host("amqp://guest:hunter2@broker:port/x"),
+            host("amqp://guest:hunter2/3@broker:5672/x"),
+            host("amqp://guest:hunter2?3@broker:5672/x"),
+            read("sql://guest:hunter2@broker/db//c")
+                .segments()
+                .expect_err("an empty segment"),
+        ];
+        for refusal in refused {
+            assert!(!refusal.message.contains("hunter2"), "{refusal}");
+            assert!(!refusal.message.contains("guest"), "{refusal}");
+            assert!(refusal.message.contains("broker"), "{refusal}");
+        }
     }
 
     #[test]

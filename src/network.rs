@@ -3,11 +3,18 @@
 //! `10.0.0.0/8`, `192.0.2.0/24`, `2001:db8::/32`, or a bare address for the
 //! one-host network. Standard library addresses; the arithmetic is a mask.
 //! A trusted-proxy list and an authorization rule are both written in it.
+//!
+//! An IPv4 address carried in IPv6 (`::ffff:10.1.2.3`, RFC 4291 section
+//! 2.5.5.2), which is how a listener on both families sees an IPv4 caller, is
+//! the IPv4 address it carries, in a network and in what is held to it.
 
 use std::fmt;
 use std::net::IpAddr;
 
 use crate::NetError;
+
+/// The bits before the IPv4 address in an IPv6 one that carries it.
+const MAPPED_PREFIX: u8 = 96;
 
 /// A range of addresses, as a prefix.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -49,17 +56,23 @@ impl Network {
                 })?,
         };
 
+        // The IPv4 networks written in IPv6 are those under `::ffff:0:0/96`.
+        let carried = prefix
+            .checked_sub(MAPPED_PREFIX)
+            .map(|prefix| (address.to_canonical(), prefix))
+            .filter(|(carried, _)| carried.is_ipv4());
+        let (address, prefix) = carried.unwrap_or((address, prefix));
         Ok(Self { address, prefix })
     }
 
     /// Whether an address is inside this network. An address of the other
-    /// family never is.
+    /// family never is; an IPv4 address carried in IPv6 is of IPv4's.
     #[must_use]
     pub fn contains(&self, address: IpAddr) -> bool {
         // The high `prefix` bits, set: the shift by the full width that
         // `prefix == 0` asks for is no shift there is, and leaves none set.
         let host_bits = |width: u32| width.saturating_sub(u32::from(self.prefix));
-        match (self.address, address) {
+        match (self.address, address.to_canonical()) {
             (IpAddr::V4(network), IpAddr::V4(address)) => {
                 let mask = u32::MAX.checked_shl(host_bits(32)).unwrap_or(0);
                 (u32::from(network) & mask) == (u32::from(address) & mask)
@@ -98,13 +111,29 @@ mod tests {
 
         assert!(lan.contains(address("192.0.2.77")));
         assert!(!lan.contains(address("192.0.3.1")));
-        assert!(!lan.contains(address("::ffff:192.0.2.77")), "other family");
+        assert!(!lan.contains(address("2001:db8::1")), "other family");
         assert!(network("0.0.0.0/0").contains(address("8.8.8.8")));
         assert!(
             network("10.1.2.3").contains(address("10.1.2.3")),
             "one host"
         );
         assert!(!network("10.1.2.3").contains(address("10.1.2.4")));
+    }
+
+    #[test]
+    fn an_ipv4_address_carried_in_ipv6_is_the_ipv4_address_on_either_side() {
+        let lan = network("10.0.0.0/8");
+        assert!(lan.contains(address("::ffff:10.1.2.3")));
+        assert!(!lan.contains(address("::ffff:11.1.2.3")));
+        assert!(!lan.contains(address("::10.1.2.3")), "not a mapped one");
+        for written in ["::ffff:10.0.0.0/104", "::ffff:10.1.2.3"] {
+            let mapped = network(written);
+            assert!(mapped.contains(address("10.1.2.3")), "{written}");
+            assert!(mapped.contains(address("::ffff:10.1.2.3")), "{written}");
+            assert!(!mapped.contains(address("11.1.2.3")), "{written}");
+        }
+        assert_eq!(network("::ffff:0:0/96").to_string(), "0.0.0.0/0");
+        assert!(!network("::/0").contains(address("::ffff:10.1.2.3")));
     }
 
     #[test]

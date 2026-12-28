@@ -5,7 +5,8 @@ use std::net::{IpAddr, SocketAddr};
 use crate::NetError;
 
 /// Read an address as a transport writes it: bare, with a port, or an IPv6
-/// address in brackets with or without one.
+/// address in brackets with or without one. An IPv4 address carried in IPv6,
+/// as a listener on both families sees an IPv4 caller, is read as IPv4.
 ///
 /// # Errors
 ///
@@ -14,15 +15,15 @@ pub fn parse(text: &str) -> Result<IpAddr, NetError> {
     let text = text.trim();
 
     if let Ok(address) = text.parse::<IpAddr>() {
-        return Ok(address);
+        return Ok(address.to_canonical());
     }
     if let Ok(socket) = text.parse::<SocketAddr>() {
-        return Ok(socket.ip());
+        return Ok(socket.ip().to_canonical());
     }
     if let Some(inner) = text.strip_circumfix('[', ']')
         && let Ok(address) = inner.parse::<IpAddr>()
     {
-        return Ok(address);
+        return Ok(address.to_canonical());
     }
 
     Err(NetError::new(format!(
@@ -61,6 +62,18 @@ mod tests {
             parse("[2001:db8::1]:443").expect("the form with a port should parse"),
             six
         );
+    }
+
+    #[test]
+    fn an_ipv4_address_carried_in_ipv6_is_read_as_ipv4_in_every_form() {
+        for text in [
+            "::ffff:192.0.2.10",
+            "[::ffff:192.0.2.10]",
+            "[::ffff:192.0.2.10]:4711",
+        ] {
+            let read = parse(text).expect("the form should parse");
+            assert_eq!(read.to_string(), "192.0.2.10", "{text}");
+        }
     }
 
     #[test]

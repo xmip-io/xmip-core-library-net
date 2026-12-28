@@ -20,6 +20,8 @@ use super::frame::{self, ACK, END_HEADERS, END_STREAM, Frame, Kind};
 use super::hpack::{Encoder, integer, table};
 use super::{Limits, Now, PREFACE, Server};
 
+mod shut;
+
 /// What the peer sends, read off in order, and what this side wrote.
 struct Scripted {
     input: Cursor<Vec<u8>>,

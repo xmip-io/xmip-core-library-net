@@ -21,13 +21,15 @@ use crate::read;
 /// The largest number of header lines read before giving up.
 const MAX_HEADERS: usize = 200;
 
-/// Read the lines before the blank line that ends a head. A connection
-/// that closes first ends it too, so a peer that sent nothing reads as no
-/// lines at all.
+/// Read the lines before the blank line that ends a head. A peer that sent
+/// nothing reads as no lines at all; a head the connection ends after its
+/// first line and before its blank line is cut, and is no head: what was cut
+/// off may have framed a body.
 ///
 /// # Errors
 ///
-/// Where the connection could not be read, a line was over
+/// Where the connection could not be read or ended inside the head, which is
+/// the connection's failure and not the peer's; where a line was over
 /// [`crate::read::MAX_LINE`] or not UTF-8, or the peer sent more header
 /// lines than [`MAX_HEADERS`] — which is a peer misbehaving, not a large
 /// request.
@@ -36,7 +38,7 @@ pub fn read_head(reader: &mut impl BufRead) -> Result<Vec<String>, NetError> {
 
     while let Some(line) = read::line(reader)? {
         if line.is_empty() {
-            break;
+            return Ok(lines);
         }
 
         if lines.len() == MAX_HEADERS {
@@ -46,7 +48,11 @@ pub fn read_head(reader: &mut impl BufRead) -> Result<Vec<String>, NetError> {
         lines.push(line);
     }
 
-    Ok(lines)
+    if lines.is_empty() {
+        return Ok(lines);
+    }
+    let cut = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+    Err(NetError::from_io("reading a head", &cut))
 }
 
 /// Header lines as names and values, the space and tabs around each value
@@ -243,6 +249,25 @@ mod tests {
 
         assert_eq!(head.len(), 2);
         assert_eq!(reader, b"body");
+    }
+
+    #[test]
+    fn a_head_cut_before_its_blank_line_is_refused_and_nothing_sent_is_no_lines() {
+        for cut in [
+            "POST / HTTP/1.1",
+            "POST / HTTP/1.1\r\n",
+            "POST / HTTP/1.1\r\nHost: x\r\nContent-Le",
+            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n",
+        ] {
+            let failure = read_head(&mut cut.as_bytes()).expect_err("a cut head");
+            assert_eq!(
+                failure.io,
+                Some(std::io::ErrorKind::UnexpectedEof),
+                "the connection's failure: {cut:?}"
+            );
+        }
+        let nothing = read_head(&mut &b""[..]).expect("nothing sent is no failure");
+        assert_eq!(nothing, [] as [String; 0]);
     }
 
     #[test]

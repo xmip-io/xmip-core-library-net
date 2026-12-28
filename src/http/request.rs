@@ -58,6 +58,13 @@ impl Request {
         find(&self.headers, name)
     }
 
+    /// Whether the request says `option` of its connection: `Connection` is
+    /// a list of tokens in any case (RFC 9110 section 7.6.1).
+    #[must_use]
+    pub fn says(&self, option: &str) -> bool {
+        super::says(&self.headers, option)
+    }
+
     /// One query parameter's value.
     #[must_use]
     pub fn query_value(&self, name: &str) -> Option<&str> {

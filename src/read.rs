@@ -170,9 +170,26 @@ pub const CHUNK: usize = 64 * 1024;
 /// Where the connection could not be read, or ended first.
 pub fn exact(reader: &mut impl Read, length: usize, what: &str) -> Result<Vec<u8>, NetError> {
     let mut bytes = Vec::new();
-    while bytes.len() < length {
+    exact_onto(&mut bytes, reader, length, what)?;
+    Ok(bytes)
+}
+
+/// Exactly `length` bytes more onto `bytes`, held as they arrive, as
+/// [`exact`] reads them.
+///
+/// # Errors
+///
+/// As [`exact`]; what arrived before is on `bytes`.
+pub(crate) fn exact_onto(
+    bytes: &mut Vec<u8>,
+    reader: &mut impl Read,
+    length: usize,
+    what: &str,
+) -> Result<(), NetError> {
+    let end = bytes.len().saturating_add(length);
+    while bytes.len() < end {
         let filled = bytes.len();
-        let asked = length.saturating_sub(filled).min(CHUNK);
+        let asked = end.saturating_sub(filled).min(CHUNK);
         bytes.resize(filled.saturating_add(asked), 0);
         match reader.read(bytes.get_mut(filled..).unwrap_or_default()) {
             Ok(0) => {
@@ -184,7 +201,7 @@ pub fn exact(reader: &mut impl Read, length: usize, what: &str) -> Result<Vec<u8
             Err(failed) => return Err(NetError::from_io(&format!("reading {what}"), &failed)),
         }
     }
-    Ok(bytes)
+    Ok(())
 }
 
 /// A header of `N` bytes whole, or `None` where the connection ended

@@ -56,6 +56,13 @@ impl Response {
         find(&self.headers, name)
     }
 
+    /// Whether the response says `option` of its connection: `Connection` is
+    /// a list of tokens in any case (RFC 9110 section 7.6.1).
+    #[must_use]
+    pub fn says(&self, option: &str) -> bool {
+        super::says(&self.headers, option)
+    }
+
     /// One trailer field's value, however it was capitalized.
     #[must_use]
     pub fn trailer_value(&self, name: &str) -> Option<&str> {

@@ -28,8 +28,10 @@ const _: () = assert!(BUFFERED as usize == MAX_BODY);
 pub struct Limits {
     /// The body octets the peer may have sent and the application not yet
     /// taken, every stream together: the connection's receive window,
-    /// given back only as bodies are taken. Never under the 65 535 octets
-    /// every connection starts with, nor over 2^31 - 1.
+    /// given back only as bodies are taken. Where bodies still arriving
+    /// have used all of it, the newest is refused (`REFUSED_STREAM`). Never
+    /// under the 65 535 octets every connection starts with, nor over
+    /// 2^31 - 1.
     pub buffered: u32,
     /// The span the frames below are counted over.
     pub span: Duration,
