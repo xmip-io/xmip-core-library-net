@@ -15,6 +15,12 @@
 
 use std::path::PathBuf;
 
+/// The value of a Windows service's own registration that states the local
+/// endpoint its node serves: written as the node is installed, by an
+/// administrator alone, and read by a surface to know whose the pipe is
+/// (`Stream::verify_operations_owner`; ADR-0014, amendment 2026-12-28).
+pub const ENDPOINT_VALUE: &str = "LocalEndpoint";
+
 cfg_select! {
     unix => {
         mod unix;
@@ -239,6 +245,37 @@ mod tests {
         let nobody = openers(&["XMIP-NO-SUCH\\nobody-at-all".to_string()])
             .expect_err("a name nobody has should be refused");
         assert!(nobody.contains("knows no account or group"), "{nobody}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_connections_reads_end_as_one_waits_as_it_begins_and_before_it_does() {
+        for round in 0..100 {
+            let listener = Listener::bind(&fresh("reads"), &[]).expect("it should be made");
+            let patience = Some(Duration::from_secs(5));
+            let client = connect(listener.path(), patience).expect("connected");
+            let mut served = listener.accept(None).expect("accepted");
+            let reads = served.reads().expect("its reads");
+            let cut = reads.cut();
+            let (tell, told) = std::sync::mpsc::channel();
+            let reading = std::thread::spawn(move || {
+                tell.send(()).expect("told");
+                let mut once = || reads.read(|| served.read(&mut [0; 1]));
+                (once(), once())
+            });
+            told.recv().expect("the reader runs");
+            for _ in 0..round * 100 {
+                std::hint::spin_loop();
+            }
+            cut.end();
+            // Joined, both ended: a read missed would wait for good.
+            let (first, second) = reading.join().expect("the reader ends");
+            for read in [first, second] {
+                let ended = read.expect_err("an ended read should fail");
+                assert_eq!(ended.kind(), std::io::ErrorKind::ConnectionAborted);
+            }
+            drop(client);
+        }
     }
 
     #[cfg(windows)]

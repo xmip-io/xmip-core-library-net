@@ -16,17 +16,22 @@ use windows_sys::Win32::System::IO::CancelIoEx;
 use crate::Locked;
 use crate::system::overlapped::{Event, On, code_of, waited};
 
-/// Read into `buffer` from `pipe`, waiting until something comes: how much
-/// was read, `0` where the peer is gone.
+/// Read into `buffer` from `pipe`, waiting on `event` until something comes
+/// or, where one is given, `stop` is set: how much was read, `0` where the
+/// peer is gone.
 ///
 /// # Errors
 ///
 /// The read's failure, or its cancel.
-pub(crate) fn read(pipe: &OwnedHandle, event: &Event, buffer: &mut [u8]) -> std::io::Result<usize> {
+pub(crate) fn read(
+    pipe: &OwnedHandle,
+    (event, stop): (&Event, Option<&Event>),
+    buffer: &mut [u8],
+) -> std::io::Result<usize> {
     use windows_sys::Win32::Storage::FileSystem::ReadFile;
     let length = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
     let handle = handle_of(pipe);
-    let read = waited(On::File(handle), event, None, None, |overlapped| {
+    let read = waited(On::File(handle), event, None, stop, |overlapped| {
         // SAFETY: `buffer` holds `length` bytes and outlives the operation,
         // which `waited` ends before it returns.
         unsafe {

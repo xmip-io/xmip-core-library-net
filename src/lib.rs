@@ -28,7 +28,8 @@
 //! halves, with the exchange of a request for its answer: HTTP/1.1
 //! ([`http`], to an [`Endpoint`]) and HTTP/2 with its header compression
 //! ([`http2`]), and gRPC's framing of a message on it ([`grpc`]); and a
-//! long-lived connection read until its side ends ([`watched`]); and a
+//! long-lived connection read until its side ends ([`watched`]), its reads
+//! ended at once from another thread ([`reads`]); and a
 //! named local endpoint, where it is on this system and the named pipe
 //! itself, made, accepted, connected to, read and written ([`pipe`]); and,
 //! on Unix, a path a listener binds, claimed before it is bound, so
@@ -84,6 +85,7 @@ mod network;
 pub mod pipe;
 mod reach;
 pub mod read;
+pub mod reads;
 pub mod reply;
 #[cfg(feature = "rpc")]
 pub mod rpc;

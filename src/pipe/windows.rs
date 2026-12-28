@@ -21,22 +21,21 @@
 //! A pipe has no read timeout: a read waiting on its peer is ended by
 //! [`Cancel`], the pipe's I/O cancelled from another thread.
 //!
-//! The calls into Windows are the crate's one folder of them,
-//! `crate::system::pipe`; this file writes none.
+//! The calls into Windows are in `crate::system::pipe`; this file writes none.
 
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{Read, Write};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use std::os::windows::ffi::OsStrExt;
-
 use codec::wide::Wide;
 
 use crate::Locked;
+use crate::reads::Reads;
 use crate::system::overlapped::Event;
 use crate::system::pipe::{account, client, instance, io};
 
@@ -63,8 +62,7 @@ const BUFFER: u32 = 64 * 1024;
 /// read in one (measured 2026-10-21, open problem 35).
 const READ: usize = 16 * 1024;
 
-/// How many names [`NAMES`] keeps before it starts again: far more
-/// accounts than one machine's callers run as.
+/// How many names [`NAMES`] keeps: far more than one machine's callers.
 const KEPT_NAMES: usize = 1024;
 
 /// The names of the accounts that connected, by the identifier each token
@@ -176,6 +174,8 @@ pub struct Stream {
     pipe: OwnedHandle,
     /// What its reads and writes wait on.
     event: Event,
+    /// What ends its reads, once asked for ([`Stream::reads`]).
+    stop: Option<Arc<Event>>,
     open: Arc<Mutex<Option<usize>>>,
     /// Whether this is the made end, which may ask who connected.
     made: bool,
@@ -196,14 +196,14 @@ impl fmt::Debug for Stream {
 impl Stream {
     /// Verify the operating system owner before sending local Operations
     /// data: this process's account, the system, the administrators, or the
-    /// account the service `service`, the node reached, is installed under.
+    /// account the node that serves `endpoint` is installed under.
     ///
     /// # Errors
     ///
     /// The caller cannot identify the owner or the owner is untrusted.
-    pub fn verify_operations_owner(&self, service: &str) -> std::io::Result<()> {
+    pub fn verify_operations_owner(&self, endpoint: &str) -> std::io::Result<()> {
         let caller = account::running_as().map_err(|why| std::io::Error::other(why.message))?;
-        instance::trusted_owner(&self.pipe, &caller, service)
+        instance::trusted_owner(&self.pipe, &caller, endpoint)
     }
 }
 
@@ -213,6 +213,7 @@ impl Stream {
         Self {
             pipe,
             event,
+            stop: None,
             open: Arc::new(Mutex::new(Some(handle))),
             made,
             read_ahead: Vec::new(),
@@ -265,7 +266,7 @@ impl Stream {
         }
         if self.read_ahead.is_empty() {
             let mut first = [0u8; 64];
-            let read = io::read(&self.pipe, &self.event, &mut first)
+            let read = io::read(&self.pipe, self.waits(), &mut first)
                 .map_err(|error| format!("the caller sent nothing: {error}"))?;
             if read == 0 {
                 return Err("the caller sent nothing".to_string());
@@ -287,10 +288,27 @@ impl Stream {
             .flatten()
     }
 
-    /// What ends a read waiting on this connection, from another thread.
+    /// What ends the read waiting on this connection now, and none after.
     #[must_use]
     pub fn cancel(&self) -> Cancel {
         Cancel(Arc::clone(&self.open))
+    }
+
+    /// This connection's reads (`crate::reads`), each from here on waiting
+    /// on an event beside what comes: once its side sets it, it stays set.
+    ///
+    /// # Errors
+    ///
+    /// Where Windows makes no event.
+    pub fn reads(&mut self) -> std::io::Result<Reads> {
+        let stop = Arc::new(Event::new()?);
+        self.stop = Some(Arc::clone(&stop));
+        Ok(Reads::woken_by(move || stop.set()))
+    }
+
+    /// What a read waits on: what comes, and its side's end.
+    fn waits(&self) -> (&Event, Option<&Event>) {
+        (&self.event, self.stop.as_deref())
     }
 }
 
@@ -306,10 +324,10 @@ impl Read for Stream {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         if self.read_ahead.is_empty() {
             if buffer.len() >= READ {
-                return io::read(&self.pipe, &self.event, buffer);
+                return io::read(&self.pipe, self.waits(), buffer);
             }
             let mut read = [0u8; READ];
-            let count = io::read(&self.pipe, &self.event, &mut read)?;
+            let count = io::read(&self.pipe, self.waits(), &mut read)?;
             if count == 0 {
                 return Ok(0);
             }

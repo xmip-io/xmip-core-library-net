@@ -2,7 +2,7 @@
 //! taken in turn until the listener stops, a failed accept asked again
 //! after a pause ([`each`]); what it takes at once counted, a connection
 //! past its count closed as it is accepted ([`Counts`]); and the thread
-//! waiting in it, stopped, woken by a connection of its own and joined
+//! waiting in it, stopped, woken as its door is shut ([`Door`]) and joined
 //! ([`woken`]).
 //!
 //! **The accept.** One that fails — out of handles, a connection reset
@@ -20,7 +20,8 @@
 //! listeners started a thread for every connection before its peer was
 //! known (the outside review of 2026-11-28, on unbounded accepts).
 //!
-//! **The stop.** A stop asks again until the thread has heard: a wake
+//! **The stop.** Windows ends the accept itself; elsewhere a connection of
+//! the listener's own does. A stop asks again until the thread has heard: a wake
 //! connection given up before it was accepted — on a loaded machine, or
 //! with the machine's ports in use — is no connection at all, and one wake
 //! lost left a listener's accept waiting for good and its stop with it (the
@@ -30,17 +31,20 @@
 
 mod backoff;
 mod counts;
+mod door;
+mod thread;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use backoff::Backoff;
 pub use counts::{Counted, Counts, Limits, Refused, Taken};
+pub use door::{Door, Shuts};
+pub use thread::{Accepting, started, woken};
 
 /// Each connection `accept` takes handed to `accepted`, until `stopped`
 /// says the listener stops — asked as each accept returns, so a stop's
-/// knock ([`knock`]) ends it. A failed accept is asked again after a pause
+/// ([`Shuts::shut`]) ends it. A failed accept is asked again after a pause
 /// that doubles while it keeps failing.
 pub fn each<T>(
     mut accept: impl FnMut() -> std::io::Result<T>,
@@ -81,41 +85,15 @@ pub fn knock(address: SocketAddr, patience: Duration) -> bool {
     crate::connect(wakeable(address), Some(patience)).is_ok()
 }
 
-/// `accepting` joined once it has heard `knock` — asked again for as long
-/// as it has not ended, each knock that connected given `patience` to be
-/// heard — and what it returned.
-///
-/// # Errors
-///
-/// Where the thread panicked, as [`JoinHandle::join`].
-pub fn woken<T>(
-    accepting: JoinHandle<T>,
-    patience: Duration,
-    mut knock: impl FnMut() -> bool,
-) -> thread::Result<T> {
-    while !accepting.is_finished() {
-        let heard = if knock() { patience } else { Duration::ZERO };
-        // A patience past what the clock counts to waits for the end.
-        let until = Instant::now().checked_add(heard);
-        // A connected knock ends the accept at once; one lost is asked
-        // again after a moment, never in a loop that holds a processor.
-        loop {
-            thread::sleep(Duration::from_micros(200));
-            if accepting.is_finished() || until.is_some_and(|until| Instant::now() >= until) {
-                break;
-            }
-        }
-    }
-    accepting.join()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
     use std::io::ErrorKind;
     use std::net::TcpListener;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::time::Instant;
 
     #[test]
     fn a_failed_accept_is_asked_again_after_a_pause_and_a_taken_one_is_handed_over() {
@@ -143,14 +121,15 @@ mod tests {
         let address = listener.local_addr().expect("the address should be known");
         let stopping = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stopping);
-        let accepting = thread::spawn(move || {
+        let accepting = started("a listener", move || {
             loop {
                 let accepted = listener.accept();
                 if stopped.load(Ordering::SeqCst) {
                     return accepted.is_ok();
                 }
             }
-        });
+        })
+        .expect("the thread should start");
         stopping.store(true, Ordering::SeqCst);
         // The first two knocks lost, as a connection given up before it
         // was accepted is; the third connects.
@@ -161,6 +140,13 @@ mod tests {
         .expect("the thread should join");
         assert!(woke, "woken by a connection");
         assert!(knocks.load(Ordering::SeqCst) >= 3, "asked again");
+    }
+
+    #[test]
+    fn a_thread_that_panicked_is_told_as_it_is_joined_and_needs_no_knock_after() {
+        let accepting = started("a listener", || panic!("the accept"));
+        let accepting: Accepting<()> = accepting.expect("the thread should start");
+        assert_matches!(woken(accepting, Duration::from_secs(1), || false), Err(_));
     }
 
     #[test]

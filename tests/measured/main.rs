@@ -7,6 +7,7 @@
 //!
 //! - a target read per Message costs a scan of it, five microseconds a read;
 //! - a named pipe's bounded accept gives up soon after its wait;
+//! - a read waiting on its peer is ended within a millisecond;
 //! - a connect nobody listens for is refused within two milliseconds,
 //!   Windows included, however often a lost SYN would be sent again, and
 //!   one a listener answers is as quick, each the fastest of five over a
@@ -15,12 +16,14 @@
 //!   whole: a landing saw 11 ms.
 
 use std::hint::black_box;
+use std::io::Read;
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use xcore::latency::{Spread, spread};
 use xmip_core_library_net::pipe::{Listener, path_of};
+use xmip_core_library_net::reads::Reads;
 use xmip_core_library_net::{
     NetError, RETRANSMISSION, Retransmission, Target, connect, fixture, retransmit_by,
 };
@@ -146,5 +149,39 @@ fn an_accept_nobody_answers_gives_up_soon_after_its_wait() {
     assert!(
         waited.fastest_of_five < Duration::from_millis(500),
         "waited {waited:?}"
+    );
+}
+
+#[test]
+fn a_read_waiting_on_its_peer_is_ended_within_a_millisecond() {
+    // From the end to the read returned on its own thread; until 2026-12-28
+    // a stop waited for the read's next look, up to 50 ms away.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+    let address = listener.local_addr().expect("bound");
+    let ended = (0..ROUNDS)
+        .map(|_| {
+            let near = connect(address, Some(Duration::from_secs(5))).expect("connected");
+            // bounded: the connect above is answered on loopback
+            let (mut far, _) = listener.accept().expect("accepted");
+            let reads = Reads::of(&far).expect("its reads");
+            let cut = reads.cut();
+            let reading = std::thread::spawn(move || {
+                let read = reads.read(|| far.read(&mut [0; 1]));
+                (read.is_err(), Instant::now())
+            });
+            // Given a moment, so it waits as the end comes.
+            std::thread::sleep(Duration::from_millis(1));
+            let began = Instant::now();
+            cut.end();
+            let (failed, at) = reading.join().expect("the reader ends");
+            assert!(failed, "an ended read should fail");
+            drop(near);
+            at.saturating_duration_since(began)
+        })
+        .collect();
+    let ended = spread("a waiting read ended", ended);
+    assert!(
+        ended.fastest_of_five < Duration::from_millis(1),
+        "ended after {ended:?}"
     );
 }

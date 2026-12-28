@@ -210,12 +210,13 @@ pub(crate) fn client_process(pipe: &OwnedHandle) -> std::io::Result<u32> {
 /// Check the owner on the connected handle itself before writing an Operations
 /// request. A name lookup or a process ID can race a replacement server.
 /// The owner is `caller`, the system, the administrators, or the account the
-/// service `service` is installed under (`service::account`): the node's
-/// own, and no other service's.
+/// node serving `endpoint` is installed under: the service named as the
+/// endpoint is (`service::account`), or the one serving the pipe where its
+/// registration states the endpoint (`service::serving`); no other service's.
 pub(crate) fn trusted_owner(
     pipe: &OwnedHandle,
     caller: &[u32],
-    service: &str,
+    endpoint: &str,
 ) -> std::io::Result<()> {
     use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
     use windows_sys::Win32::Security::OWNER_SECURITY_INFORMATION;
@@ -241,13 +242,29 @@ pub(crate) fn trusted_owner(
     let _owned = Descriptor(descriptor);
     // SAFETY: `owner` is null or the identifier Windows wrote within the
     // descriptor, which outlives the call.
-    if unsafe { trusts(owner, caller, || super::service::account(service)) } {
+    if unsafe { trusts(owner, caller, || super::service::account(endpoint)) } {
+        return Ok(());
+    }
+    let serving = || super::service::serving(server_process(pipe)?, endpoint);
+    // SAFETY: as above.
+    if unsafe { trusts(owner, caller, serving) } {
         return Ok(());
     }
     Err(std::io::Error::new(
         std::io::ErrorKind::PermissionDenied,
-        "untrusted Operations pipe owner",
+        "untrusted Operations pipe owner: no service is registered to serve this endpoint \
+         under that account; a node whose [operate] local changed is installed again",
     ))
+}
+
+/// The process id of the server of the instance `pipe`, by its client's end;
+/// `None` where Windows does not say.
+fn server_process(pipe: &OwnedHandle) -> Option<u32> {
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    let mut process = 0u32;
+    // SAFETY: `pipe` is an open instance; `process` receives the id.
+    let said = unsafe { GetNamedPipeServerProcessId(handle_of(pipe), &raw mut process) };
+    (said != 0).then_some(process)
 }
 
 /// Whether `owner` is `caller`, the system, the administrators, or what

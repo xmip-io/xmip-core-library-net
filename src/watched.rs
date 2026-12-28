@@ -2,30 +2,38 @@
 //! once for every long-lived link in the estate — the cluster's Event links
 //! and the operate plane's connections.
 //!
-//! The socket under it carries a short read timeout; a read that waited
-//! that long with nothing come is tried again, and nothing read is lost by
-//! it. Between tries it looks whether its side is ending, so a stop reaches
-//! a connection blocked reading within one timeout: shutting a socket from
-//! another thread does not wake a blocked read on every platform. Writes
-//! pass straight through.
+//! Its side ends it through its reads ([`crate::reads`]), which wakes a read
+//! that waits at once. Until 2026-12-28 each read waited 50 ms at a time and
+//! looked between whether its side was ending. Writes pass straight through.
 //!
 //! The peer's silence is counted on the caller's clock, read through `now`
 //! as `ending` is asked through its own: a Library reads no clock (ADR-0068,
 //! amendments 2026-11-14 and 2026-11-15), so a caller hands in its Clock's
-//! monotonic reading, and a test steps that Clock past the silence with no
-//! sleep.
+//! monotonic reading, and a test steps that Clock past the silence. Where a
+//! silence is given the socket carries it as its read timeout ([`timeout`]):
+//! a read waits it out once, and the clock says whether the peer was silent.
 
 use std::fmt;
 use std::io::{ErrorKind, Read, Write};
 use std::time::Duration;
 
-/// `reading`, read until `ending` says its side ends or, where `silence`
-/// is given, the peer says nothing for that long on the clock `now` reads.
-pub struct Watched<R, E, N> {
-    /// The connection, its socket's read timeout set short.
+use crate::reads::Reads;
+
+/// The read timeout the socket of a connection watched for `silence`
+/// carries: a moment over it, so the clock finds the silence passed as the
+/// wait ends, and none is begun again.
+#[must_use]
+pub const fn timeout(silence: Duration) -> Duration {
+    silence.saturating_add(Duration::from_millis(1))
+}
+
+/// `reading`, read until its side ends `reads` or, where `silence` is
+/// given, the peer says nothing for that long on the clock `now` reads.
+pub struct Watched<R, N> {
+    /// The connection.
     pub reading: R,
-    /// Whether its side is ending.
-    pub ending: E,
+    /// Its reads, which its side ends.
+    pub reads: Reads,
     /// What the time is, in nanoseconds from a moment of the caller's
     /// clock's own: `xcore::Clock::monotonic_nanos` of the Clock it was
     /// handed.
@@ -36,14 +44,14 @@ pub struct Watched<R, E, N> {
     pub heard: i128,
 }
 
-impl<R, E, N: Fn() -> i128> Watched<R, E, N> {
-    /// `reading`, watched for `ending` on the clock `now` reads, the peer
+impl<R, N: Fn() -> i128> Watched<R, N> {
+    /// `reading`, read through `reads`, on the clock `now` reads, the peer
     /// heard now and never taken for silent.
-    pub fn new(reading: R, ending: E, now: N) -> Self {
+    pub fn new(reading: R, reads: Reads, now: N) -> Self {
         let heard = now();
         Self {
             reading,
-            ending,
+            reads,
             now,
             silence: None,
             heard,
@@ -51,27 +59,25 @@ impl<R, E, N: Fn() -> i128> Watched<R, E, N> {
     }
 }
 
-/// The connection and its watch; `ending` and `now` are the caller's
-/// closures, and say nothing printed.
-impl<R: fmt::Debug, E, N> fmt::Debug for Watched<R, E, N> {
+/// The connection and its watch; `now` is the caller's closure, and says
+/// nothing printed.
+impl<R: fmt::Debug, N> fmt::Debug for Watched<R, N> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Watched")
             .field("reading", &self.reading)
+            .field("reads", &self.reads)
             .field("silence", &self.silence)
             .field("heard", &self.heard)
             .finish_non_exhaustive()
     }
 }
 
-impl<R: Read, E: Fn() -> bool, N: Fn() -> i128> Read for Watched<R, E, N> {
+impl<R: Read, N: Fn() -> i128> Read for Watched<R, N> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         loop {
-            match self.reading.read(buffer) {
+            match self.reads.read(|| self.reading.read(buffer)) {
                 Err(error) if crate::timed_out(&error) => {
-                    if (self.ending)() {
-                        return Err(ErrorKind::ConnectionAborted.into());
-                    }
                     let now = (self.now)();
                     if self
                         .silence
@@ -92,7 +98,7 @@ impl<R: Read, E: Fn() -> bool, N: Fn() -> i128> Read for Watched<R, E, N> {
     }
 }
 
-impl<R: Write, E, N> Write for Watched<R, E, N> {
+impl<R: Write, N> Write for Watched<R, N> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         self.reading.write(bytes)
     }
@@ -144,14 +150,17 @@ mod tests {
         }
     }
 
+    /// The reads of a side that never ends.
+    fn unended() -> Reads {
+        Reads::woken_by(|| {})
+    }
+
     #[test]
     fn a_read_that_waited_is_tried_again_and_loses_nothing() {
         let clock = Stepped::default();
-        let mut watched = Watched::new(
-            slow(&clock, 3, Duration::ZERO),
-            || false,
-            || clock.monotonic_nanos(),
-        );
+        let mut watched = Watched::new(slow(&clock, 3, Duration::ZERO), unended(), || {
+            clock.monotonic_nanos()
+        });
         let mut buffer = [0u8; 8];
         assert_eq!(
             watched.read(&mut buffer).expect("the read should succeed"),
@@ -163,12 +172,15 @@ mod tests {
     #[test]
     fn an_ending_side_stops_waiting() {
         let clock = Stepped::default();
+        let reads = unended();
+        let side = reads.cut();
         let looked = Cell::new(0);
-        let ending = || {
+        // Its side ends at its third wait.
+        let mut watched = Watched::new(slow(&clock, 9, Duration::ZERO), reads, || {
             looked.set(looked.get() + 1);
-            looked.get() > 2
-        };
-        let mut watched = Watched::new(slow(&clock, 9, Duration::ZERO), ending, || {
+            if looked.get() == 3 {
+                side.end();
+            }
             clock.monotonic_nanos()
         });
         let mut buffer = [0u8; 8];
@@ -176,7 +188,7 @@ mod tests {
             .read(&mut buffer)
             .expect_err("a read past the end should fail");
         assert_eq!(ended.kind(), ErrorKind::ConnectionAborted);
-        assert_eq!(looked.get(), 3);
+        assert_eq!(watched.reading.waits, 7, "no wait begun after the end");
     }
 
     #[test]
@@ -186,7 +198,7 @@ mod tests {
         let beat = Duration::from_secs(10);
 
         // Silent through two waits, heard at the third: within its silence.
-        let mut heard = Watched::new(slow(&clock, 2, beat), || false, || clock.monotonic_nanos());
+        let mut heard = Watched::new(slow(&clock, 2, beat), unended(), || clock.monotonic_nanos());
         heard.silence = Some(silence);
         let mut buffer = [0u8; 8];
         assert_eq!(
@@ -198,7 +210,7 @@ mod tests {
         assert_eq!(heard.heard, clock.monotonic_nanos(), "heard as it read");
 
         // Silent through three waits: its thirty seconds passed at the third.
-        let mut silent = Watched::new(slow(&clock, 9, beat), || false, || clock.monotonic_nanos());
+        let mut silent = Watched::new(slow(&clock, 9, beat), unended(), || clock.monotonic_nanos());
         silent.silence = Some(silence);
         let began = clock.monotonic_nanos();
         let fell = silent
