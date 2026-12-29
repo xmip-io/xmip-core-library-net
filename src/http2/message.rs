@@ -64,7 +64,7 @@ pub(super) fn request_fields(scheme: &str, request: &Request) -> Vec<(String, St
         (":method".to_string(), request.method.clone()),
         (":scheme".to_string(), scheme.to_string()),
     ];
-    if let Some(host) = request.header_value("host") {
+    if let Some(host) = request.header_value(codec::header::HOST) {
         fields.push((":authority".to_string(), host.to_string()));
     }
     let path = if target.is_empty() {
@@ -115,7 +115,7 @@ pub(super) fn request_of(
         headers,
         body,
     };
-    if let Some(length) = request.header_value("content-length")
+    if let Some(length) = request.header_value(codec::header::CONTENT_LENGTH)
         && length.parse::<usize>().ok() != Some(request.body.len())
     {
         return Err(Violation::protocol(
@@ -194,9 +194,9 @@ mod tests {
     fn a_request_travels_as_pseudo_fields_then_its_own_in_lowercase() {
         let request = Request::new("POST", "/orders.OrderService/Get")
             .query("a", "b c")
-            .header("Host", "example:50051")
-            .header("Content-Type", "application/grpc")
-            .header("Connection", "keep-alive")
+            .header(codec::header::HOST, "example:50051")
+            .header(codec::header::CONTENT_TYPE, "application/grpc")
+            .header(codec::header::CONNECTION, "keep-alive")
             .header("TE", "trailers");
         let head = request_fields("https", &request);
         assert_eq!(
@@ -214,7 +214,10 @@ mod tests {
         let back = request_of(head, Vec::new()).expect("the read should succeed");
         assert_eq!(back.path, "/orders.OrderService/Get");
         assert_eq!(back.query_value("a"), Some("b c"));
-        assert_eq!(back.header_value("host"), Some("example:50051"));
+        assert_eq!(
+            back.header_value(codec::header::HOST),
+            Some("example:50051")
+        );
     }
 
     #[test]

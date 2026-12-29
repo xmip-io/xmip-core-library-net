@@ -67,7 +67,7 @@ pub(super) fn framed(message: &Message<'_>, length: u64) -> Result<(String, Stri
         write_fields(&mut lines, fields.iter().filter(|(name, _)| !frames(name)))?;
         Ok::<_, NetError>(lines)
     };
-    let close = if message.close && find(message.headers, "connection").is_none() {
+    let close = if message.close && find(message.headers, codec::header::CONNECTION).is_none() {
         "Connection: close\r\n"
     } else {
         ""
@@ -104,8 +104,8 @@ mod tests {
         // Until 2026-11-22 a Content-Length or Transfer-Encoding a caller
         // handed the writer was written beside the writer's own.
         let request = Request::new("POST", "/")
-            .header("Host", "x")
-            .header("content-length", "99")
+            .header(codec::header::HOST, "x")
+            .header(codec::header::CONTENT_LENGTH, "99")
             .header("Transfer-Encoding", "chunked")
             .body(b"abc");
         let mut written = Vec::new();
@@ -120,14 +120,14 @@ mod tests {
         assert_eq!(read.body, b"abc");
 
         let answer = Response::new(200)
-            .header("Content-Length", "1")
+            .header(codec::header::CONTENT_LENGTH, "1")
             .body(b"abc")
             .trailer("Transfer-Encoding", "gzip")
             .trailer("grpc-status", "0");
         let mut written = Vec::new();
         write_response(&mut written, &answer).expect("the write should succeed");
         let text = String::from_utf8_lossy(&written);
-        assert!(!text.contains("Content-Length"), "{text}");
+        assert!(!text.contains(codec::header::CONTENT_LENGTH), "{text}");
         assert_eq!(text.matches("Transfer-Encoding:").count(), 1, "{text}");
         let back = read_response(&mut &written[..]).expect("the read should succeed");
         assert_eq!(back.body, b"abc");
@@ -137,7 +137,7 @@ mod tests {
         );
 
         let mut written = Vec::new();
-        let unchanged = Response::new(304).header("Content-Length", "7");
+        let unchanged = Response::new(304).header(codec::header::CONTENT_LENGTH, "7");
         write_response(&mut written, &unchanged).expect("the write should succeed");
         assert!(!String::from_utf8_lossy(&written).contains("Length"));
     }

@@ -54,7 +54,7 @@ impl Signing {
     #[must_use]
     pub fn length(&self) -> u64 {
         self.request
-            .header_value("content-length")
+            .header_value(codec::header::CONTENT_LENGTH)
             .and_then(|length| length.parse().ok())
             .unwrap_or(0)
     }
@@ -93,7 +93,7 @@ mod tests {
     fn a_challenge_is_the_scope_the_head_as_written_and_the_held_body() {
         let request = Request::new("POST", "/orders")
             .query("Action", "SendMessage")
-            .header("Host", "sqs.local")
+            .header(codec::header::HOST, "sqs.local")
             .header("x-amz-date", "20260910T120000Z")
             .body(b"Action=SendMessage");
         let challenge =
@@ -122,7 +122,7 @@ mod tests {
 
     #[test]
     fn a_body_sent_as_it_is_read_is_carried_by_its_length_alone() {
-        let head = Request::new("PUT", "/probe/in.edi").header("Host", "blob.local");
+        let head = Request::new("PUT", "/probe/in.edi").header(codec::header::HOST, "blob.local");
         let read = read(&challenge("", &head, 4096).expect("the write should succeed"))
             .expect("the read should succeed");
         assert_eq!((read.scope.as_str(), read.length()), ("", 4096));

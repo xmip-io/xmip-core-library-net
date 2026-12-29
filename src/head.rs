@@ -170,7 +170,7 @@ mod tests {
     #[test]
     fn fields_are_written_as_they_are_read() {
         let written = vec![
-            ("Host".to_string(), "x".to_string()),
+            (codec::header::HOST.to_string(), "x".to_string()),
             ("EXT".to_string(), String::new()),
         ];
         let mut head = String::from("NOTIFY * HTTP/1.1\r\n");
@@ -224,7 +224,7 @@ mod tests {
         ];
         for (name, value) in injected {
             let fields = [
-                ("Host".to_string(), "x".to_string()),
+                (codec::header::HOST.to_string(), "x".to_string()),
                 (name.to_string(), value.to_string()),
             ];
             let mut head = String::from("GET / HTTP/1.1\r\n");

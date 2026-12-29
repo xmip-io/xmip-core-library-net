@@ -117,7 +117,7 @@ mod tests {
                 let mut body = request.body.clone();
                 body.reverse();
                 Response::new(200)
-                    .header("Content-Type", "text/plain")
+                    .header(codec::header::CONTENT_TYPE, codec::mime::PLAIN_TEXT)
                     .body(&body)
                     .trailer("x-checksum", &request.body.len().to_string())
             })
@@ -127,14 +127,17 @@ mod tests {
             Client::handshake(near, "http", still()).expect("the handshake should succeed");
         let posted = Request::new("POST", "/orders")
             .query("id", "7")
-            .header("Host", "example")
+            .header(codec::header::HOST, "example")
             .body(b"abc");
         let answer = client
             .send(&posted)
             .expect("the request should be answered");
         assert_eq!((answer.status, answer.reason.as_str()), (200, "OK"));
         assert_eq!(answer.body, b"cba");
-        assert_eq!(answer.header_value("content-type"), Some("text/plain"));
+        assert_eq!(
+            answer.header_value(codec::header::CONTENT_TYPE),
+            Some(codec::mime::PLAIN_TEXT)
+        );
         assert_eq!(answer.trailer_value("x-checksum"), Some("3"));
         let empty = client
             .send(&Request::new("GET", "/"))
