@@ -6,8 +6,8 @@
 //! (`architecture.toml`), so a server that logs a client in — Xmip's SSH
 //! server and FTP server, the loopbacks' and the System Tests' far ends —
 //! links no authenticator: it asks the [`Check`] it was handed. The one
-//! that proves a password is `authenticate/password`'s, the one that says
-//! whether a key is the user's `authenticate/ssh-key`'s; [`only`],
+//! that proves a password is `identity/password`'s, the one that says
+//! whether a key is the user's `identity_ssh_key::authenticate`'s; [`only`],
 //! [`only_key`] and [`nobody`] are what a loopback that knows its one
 //! client is handed.
 //!
