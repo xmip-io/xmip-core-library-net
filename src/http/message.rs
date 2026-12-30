@@ -5,7 +5,7 @@
 use std::io::{self, Write};
 
 use super::body::frames;
-use super::find;
+
 use super::streamed::Streamed;
 use crate::NetError;
 use crate::head::{one_line, write_fields};
@@ -67,7 +67,9 @@ pub(super) fn framed(message: &Message<'_>, length: u64) -> Result<(String, Stri
         write_fields(&mut lines, fields.iter().filter(|(name, _)| !frames(name)))?;
         Ok::<_, NetError>(lines)
     };
-    let close = if message.close && find(message.headers, codec::header::CONNECTION).is_none() {
+    let close = if message.close
+        && codec::header::find(message.headers, codec::header::CONNECTION).is_none()
+    {
         "Connection: close\r\n"
     } else {
         ""

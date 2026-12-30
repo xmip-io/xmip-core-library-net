@@ -1,7 +1,7 @@
 //! One HTTP answer, whichever version carried it: its status and phrase,
 //! its headers, its body put back together and its trailers.
 
-use super::{find, reason};
+use super::reason;
 use crate::NetError;
 
 /// One answer, the body put back together where it was chunked.
@@ -53,7 +53,7 @@ impl Response {
     /// One header's value, however it was capitalized.
     #[must_use]
     pub fn header_value(&self, name: &str) -> Option<&str> {
-        find(&self.headers, name)
+        codec::header::find(&self.headers, name)
     }
 
     /// Whether the response says `option` of its connection: `Connection` is
@@ -66,7 +66,7 @@ impl Response {
     /// One trailer field's value, however it was capitalized.
     #[must_use]
     pub fn trailer_value(&self, name: &str) -> Option<&str> {
-        find(&self.trailers, name)
+        codec::header::find(&self.trailers, name)
     }
 
     /// The body as UTF-8 text, for an answer a protocol writes as text — a

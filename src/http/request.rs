@@ -3,7 +3,6 @@
 
 use codec::percent::encode_pairs;
 
-use super::find;
 use crate::NetError;
 
 /// One request, as the asking side builds it and the answering side reads
@@ -55,7 +54,7 @@ impl Request {
     /// One header's value, however it was capitalized.
     #[must_use]
     pub fn header_value(&self, name: &str) -> Option<&str> {
-        find(&self.headers, name)
+        codec::header::find(&self.headers, name)
     }
 
     /// Whether the request says `option` of its connection: `Connection` is

@@ -361,14 +361,6 @@ fn says(headers: &[(String, String)], option: &str) -> bool {
         .any(|said| said.trim_matches([' ', '\t']).eq_ignore_ascii_case(option))
 }
 
-/// One header's value, however the peer capitalized it.
-fn find<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
-        .map(|(_, value)| value.as_str())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
